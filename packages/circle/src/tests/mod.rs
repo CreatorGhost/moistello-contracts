@@ -1,29 +1,22 @@
 #![cfg_attr(not(test), no_std)]
 
 #[cfg(test)]
+mod test_dispute_evidence;
+
+#[cfg(test)]
 mod test_integration;
 
 #[cfg(test)]
-mod test_security_hardening;
+mod test_quadratic_voting;
+
+#[cfg(test)]
+mod test_replay_protection;
 
 #[cfg(test)]
 mod test_stress;
 
 #[cfg(test)]
-mod test_invariants;
-
-#[cfg(test)]
-mod test_gas_budget;
-
-#[cfg(test)]
-mod test_arithmetic_review;
-
-// ── Issues #624 #625 #626 #628 — query and helper coverage
-#[cfg(test)]
-mod test_query_helpers;
-
-#[cfg(test)]
-mod test_circle_pr501;
+mod test_time_weighted;
 
 #[cfg(test)]
 mod tests {

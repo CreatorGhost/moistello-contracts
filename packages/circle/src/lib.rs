@@ -6,8 +6,10 @@
 #![deny(unused_imports)]
 
 mod contract;
+mod evidence;
 mod oracle;
 mod payout;
+mod voting;
 #[cfg(test)]
 mod test;
 #[cfg(test)]
@@ -311,10 +313,63 @@ impl Circle {
     pub fn resolve_dispute(env: Env, admin: Address, resolution: u32) -> ContractResult {
         contract::resolve_dispute(&env, &admin, resolution)
     }
-
-    /// Returns the recorded dispute resolution, if one exists.
-    pub fn get_dispute_resolution(env: Env) -> Option<DisputeResolutionRecord> {
-        contract::get_dispute_resolution(&env)
+    /// Issue #340: resolves a dispute only after the supplied evidence preimage
+    /// hashes to the commitment recorded by `raise_dispute`.
+    pub fn resolve_dispute_with_evidence(
+        env: Env,
+        admin: Address,
+        resolution: u32,
+        evidence: soroban_sdk::Bytes,
+    ) -> Result<(), types::CircleError> {
+        contract::resolve_dispute_with_evidence(&env, &admin, resolution, &evidence)
+    }
+    /// Issue #340: re-hashes candidate evidence and compares it with the active
+    /// dispute's on-chain commitment.
+    pub fn verify_evidence(
+        env: Env,
+        evidence: soroban_sdk::Bytes,
+    ) -> Result<bool, types::CircleError> {
+        contract::verify_evidence(&env, &evidence)
+    }
+    /// Issue #340: the stored dispute record (raiser, timestamp, evidence
+    /// commitment, and resolution once set), or `None` when there is none.
+    pub fn get_dispute(env: Env) -> Option<types::DisputeEntry> {
+        contract::get_dispute(&env)
+    }
+    /// Issue #330: the quadratic voting weight this member's vote will carry
+    /// (`1 + min(isqrt(balance / 10^7), 1000)`).
+    pub fn get_vote_weight(env: Env, member: Address) -> Result<u32, types::CircleError> {
+        contract::get_vote_weight(&env, &member)
+    }
+    pub fn get_status(env: Env) -> types::Circle {
+        contract::get_status(&env)
+    }
+    pub fn get_members(env: Env) -> soroban_sdk::Vec<types::Member> {
+        contract::get_members(&env)
+    }
+    pub fn get_contributions(
+        env: Env,
+        member: Address,
+        page: u32,
+        page_size: u32,
+    ) -> soroban_sdk::Vec<types::Contribution> {
+        contract::get_contributions(&env, &member, page, page_size)
+    }
+    pub fn query_round_config(env: Env, round: u32) -> Result<BytesN<32>, types::CircleError> {
+        contract::query_round_config(&env, round)
+    }
+    pub fn get_round_fee_ledger(env: Env, round: u32) -> types::RoundFeeLedger {
+        contract::get_round_fee_ledger(&env, round)
+    }
+    pub fn schedule_payout(
+        env: Env,
+        caller: Address,
+        round: u32,
+    ) -> Result<(), types::CircleError> {
+        contract::schedule_payout(&env, &caller, round)
+    }
+    pub fn is_payout_scheduled(env: Env, round: u32) -> bool {
+        contract::is_payout_scheduled(&env, round)
     }
 
     // =========================================================================
