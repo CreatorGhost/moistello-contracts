@@ -389,12 +389,30 @@ mod fp_tests {
     }
 }
 
+/// Property tests for the fixed-point helpers (`fp_add`, `fp_sub`, `fp_mul`,
+/// `fp_div`).
+///
+/// Every result is checked against an exact 256-bit reference, so a helper
+/// that wraps, truncates the wrong way, or panics near the `i128` limits
+/// fails here. The specification being enforced:
+///
+/// * `fp_mul(a, b)` is `Ok((a * b) / SCALAR)` (truncated toward zero) when the
+///   exact product `a * b` fits in `i128`, and `Err(Overflow)` otherwise.
+/// * `fp_div(a, b)` is `Err(DivisionByZero)` for `b == 0` (whatever `a` is),
+///   `Ok((a * SCALAR) / b)` (truncated toward zero) when `a * SCALAR` fits in
+///   `i128`, and `Err(Overflow)` otherwise.
+/// * `fp_add` / `fp_sub` return the exact sum / difference or a typed error,
+///   never a wrapped value.
 #[cfg(test)]
-mod tests {
+mod fp_fuzz_tests {
+    // The crate is `no_std`; proptest's macros need `std::vec!`.
+    extern crate std;
+    use std::vec;
+
     use super::*;
     use proptest::prelude::*;
 
-    /// Exact (hi, lo) 256-bit product of two u128 values for overflow-free reference checks.
+    /// Exact (hi, lo) 256-bit product of two u128 values.
     fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
         let mask = u64::MAX as u128;
         let a_lo = a & mask;
@@ -413,137 +431,211 @@ mod tests {
         (hi, lo)
     }
 
-    fn u64_boundary_strategy() -> impl Strategy<Value = u64> {
-        prop_oneof![
-            Just(0u64),
-            Just(1u64),
-            Just(2u64),
-            Just(u64::MAX - 1),
-            Just(u64::MAX),
-            any::<u64>(),
-        ]
+    /// Exact product of two i128 values, or `None` if it does not fit in
+    /// `i128`. Computed through the 256-bit magnitude, independent of
+    /// `checked_mul`.
+    fn exact_mul_i128(a: i128, b: i128) -> Option<i128> {
+        let negative = (a < 0) != (b < 0);
+        let (hi, lo) = mul_u128_wide(a.unsigned_abs(), b.unsigned_abs());
+        if hi != 0 {
+            return None;
+        }
+        if negative {
+            // |i128::MIN| == 2^127 is the largest negative magnitude.
+            if lo > 1u128 << 127 {
+                None
+            } else {
+                Some((lo as i128).wrapping_neg())
+            }
+        } else if lo > i128::MAX as u128 {
+            None
+        } else {
+            Some(lo as i128)
+        }
     }
 
-    fn u128_boundary_strategy() -> impl Strategy<Value = u128> {
+    fn expected_fp_mul(a: i128, b: i128) -> Result<i128, MathError> {
+        exact_mul_i128(a, b)
+            .map(|p| p / SCALAR)
+            .ok_or(MathError::Overflow)
+    }
+
+    fn expected_fp_div(a: i128, b: i128) -> Result<i128, MathError> {
+        if b == 0 {
+            return Err(MathError::DivisionByZero);
+        }
+        let scaled = exact_mul_i128(a, SCALAR).ok_or(MathError::Overflow)?;
+        // `scaled` is a multiple of 10^7 and so can never be i128::MIN; the
+        // MIN / -1 case is unreachable, but keep the reference total anyway.
+        scaled.checked_div(b).ok_or(MathError::Overflow)
+    }
+
+    /// `true` when `v` has the sign the exact result must have (or is 0).
+    fn sign_is_consistent(v: i128, a: i128, b: i128) -> bool {
+        v == 0 || ((v < 0) == ((a < 0) != (b < 0)))
+    }
+
+    /// Largest magnitude that can be pre-scaled by `SCALAR` in `fp_div`.
+    const MAX_DIVIDEND: i128 = i128::MAX / SCALAR;
+    /// Largest magnitude whose square still fits in `i128` (floor(sqrt(i128::MAX))).
+    const SQRT_MAX: i128 = 13_043_817_825_332_782_212;
+
+    fn i128_boundary_strategy() -> impl Strategy<Value = i128> {
         prop_oneof![
-            Just(0u128),
-            Just(1u128),
-            Just(2u128),
-            Just(u64::MAX as u128),
-            Just((u64::MAX as u128) + 1),
-            Just(u128::MAX - 1),
-            Just(u128::MAX),
-            any::<u128>(),
+            Just(0i128),
+            Just(1i128),
+            Just(-1i128),
+            Just(2i128),
+            Just(-2i128),
+            Just(SCALAR),
+            Just(-SCALAR),
+            Just(SCALAR - 1),
+            Just(SCALAR + 1),
+            Just(MAX_DIVIDEND),
+            Just(MAX_DIVIDEND + 1),
+            Just(-MAX_DIVIDEND),
+            Just(-MAX_DIVIDEND - 1),
+            Just(SQRT_MAX),
+            Just(SQRT_MAX + 1),
+            Just(-SQRT_MAX),
+            Just(-SQRT_MAX - 1),
+            Just(i64::MAX as i128),
+            Just(i64::MIN as i128),
+            Just(i128::MAX),
+            Just(i128::MAX - 1),
+            Just(i128::MIN),
+            Just(i128::MIN + 1),
+            // Realistic token amounts: up to 10^15 whole units at 7 decimals.
+            -10_000_000_000_000_000_000_000i128..=10_000_000_000_000_000_000_000i128,
+            any::<i128>(),
         ]
     }
 
     #[test]
-    fn deterministic_boundaries_never_panic() {
-        let cases: &[(u128, u128, u128)] = &[
-            (0, 0, 0),
-            (0, u128::MAX, 1),
-            (u128::MAX, 1, 1),
-            (u128::MAX, 1, u128::MAX),
-            (u128::MAX, u128::MAX, u128::MAX),
-            (u128::MAX, u128::MAX, 1),
-            (u128::MAX, 2, 2),
-            (u64::MAX as u128, u64::MAX as u128, 1),
-            (u64::MAX as u128, u64::MAX as u128, u64::MAX as u128),
-            ((u64::MAX as u128) + 1, (u64::MAX as u128) + 1, 2),
-        ];
+    fn sqrt_max_constant_is_exact() {
+        assert!(SQRT_MAX.checked_mul(SQRT_MAX).is_some());
+        assert!((SQRT_MAX + 1).checked_mul(SQRT_MAX + 1).is_none());
+    }
 
-        for &(a, b, denom) in cases {
-            let floor_res = mul_div_floor(a, b, denom);
-            let ceil_res = mul_div_ceil(a, b, denom);
+    #[test]
+    fn reference_product_matches_known_boundaries() {
+        assert_eq!(exact_mul_i128(i128::MIN, 1), Some(i128::MIN));
+        assert_eq!(exact_mul_i128(i128::MIN, -1), None);
+        assert_eq!(exact_mul_i128(i128::MAX, -1), Some(-i128::MAX));
+        assert_eq!(exact_mul_i128(i128::MAX, 2), None);
+        assert_eq!(exact_mul_i128(1i128 << 63, -(1i128 << 64)), Some(i128::MIN));
+        assert_eq!(exact_mul_i128(1i128 << 63, 1i128 << 64), None);
+    }
 
-            if denom == 0 {
-                assert!(floor_res.is_none(), "denom=0 must not succeed for floor");
-                assert!(ceil_res.is_none(), "denom=0 must not succeed for ceil");
-                continue;
-            }
+    #[test]
+    fn fp_mul_rejects_products_just_past_i128() {
+        // The product fits exactly at the boundary and overflows one step past it.
+        assert_eq!(fp_mul(SQRT_MAX, SQRT_MAX), Ok(SQRT_MAX * SQRT_MAX / SCALAR));
+        assert_eq!(fp_mul(SQRT_MAX + 1, SQRT_MAX + 1), Err(MathError::Overflow));
+        assert_eq!(fp_mul(i128::MIN, 1), Ok(i128::MIN / SCALAR));
+        assert_eq!(fp_mul(i128::MIN, -1), Err(MathError::Overflow));
+    }
 
-            // Whenever product fits in u128, result must be exact and floor <= ceil <= floor + 1.
-            let (hi, lo) = mul_u128_wide(a, b);
-            if hi == 0 {
-                let expected_floor = lo / denom;
-                let expected_ceil = if lo % denom == 0 {
-                    expected_floor
-                } else {
-                    expected_floor + 1
-                };
-                assert_eq!(floor_res, Some(expected_floor), "a={a} b={b} d={denom}");
-                assert_eq!(ceil_res, Some(expected_ceil), "a={a} b={b} d={denom}");
-            }
+    #[test]
+    fn fp_mul_truncates_toward_zero() {
+        // 0.0000001 * 0.5 = 0.00000005 -> truncated to 0 for both signs.
+        assert_eq!(fp_mul(1, SCALAR / 2), Ok(0));
+        assert_eq!(fp_mul(-1, SCALAR / 2), Ok(0));
+        // -1.5 * 0.0000001 = -0.00000015 -> -0.0000001 (toward zero, not -0.0000002).
+        assert_eq!(fp_mul(-15_000_000, 1), Ok(-1));
+    }
+
+    #[test]
+    fn fp_div_prescale_limit() {
+        assert_eq!(fp_div(MAX_DIVIDEND, SCALAR), Ok(MAX_DIVIDEND));
+        assert_eq!(fp_div(MAX_DIVIDEND + 1, SCALAR), Err(MathError::Overflow));
+        assert_eq!(fp_div(-MAX_DIVIDEND, SCALAR), Ok(-MAX_DIVIDEND));
+        assert_eq!(fp_div(-MAX_DIVIDEND - 1, SCALAR), Err(MathError::Overflow));
+        assert_eq!(fp_div(i128::MIN, -1), Err(MathError::Overflow));
+    }
+
+    #[test]
+    fn fp_div_by_zero_beats_overflow() {
+        for a in [0, 1, -1, SCALAR, MAX_DIVIDEND + 1, i128::MAX, i128::MIN] {
+            assert_eq!(fp_div(a, 0), Err(MathError::DivisionByZero), "a={a}");
         }
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(2048))]
+        #![proptest_config(ProptestConfig::with_cases(4096))]
 
         #[test]
-        fn fuzz_u64_mul_div_exact_and_no_panic(
-            a in u64_boundary_strategy(),
-            b in u64_boundary_strategy(),
-            denom in u64_boundary_strategy(),
+        fn fuzz_fp_mul_matches_exact_reference(
+            a in i128_boundary_strategy(),
+            b in i128_boundary_strategy(),
         ) {
-            let a128 = a as u128;
-            let b128 = b as u128;
-            let d128 = denom as u128;
-
-            let floor_res = mul_div_floor(a128, b128, d128);
-            let ceil_res = mul_div_ceil(a128, b128, d128);
-
-            if denom == 0 {
-                prop_assert!(floor_res.is_none());
-                prop_assert!(ceil_res.is_none());
-            } else {
-                let product = a128 * b128; // cannot overflow u128 for u64 inputs
-                let expected_floor = product / d128;
-                let expected_ceil = if product % d128 == 0 {
-                    expected_floor
-                } else {
-                    expected_floor + 1
-                };
-
-                prop_assert_eq!(floor_res, Some(expected_floor));
-                prop_assert_eq!(ceil_res, Some(expected_ceil));
+            let got = fp_mul(a, b);
+            prop_assert_eq!(got, expected_fp_mul(a, b), "a={} b={}", a, b);
+            if let Ok(v) = got {
+                prop_assert!(sign_is_consistent(v, a, b), "wrapped sign: a={} b={} v={}", a, b, v);
+                // Multiplication is commutative.
+                prop_assert_eq!(fp_mul(b, a), Ok(v));
             }
         }
 
         #[test]
-        fn fuzz_u128_mul_div_boundaries_and_overflow_safety(
-            a in u128_boundary_strategy(),
-            b in u128_boundary_strategy(),
-            denom in u128_boundary_strategy(),
+        fn fuzz_fp_div_matches_exact_reference(
+            a in i128_boundary_strategy(),
+            b in i128_boundary_strategy(),
         ) {
-            let floor_res = mul_div_floor(a, b, denom);
-            let ceil_res = mul_div_ceil(a, b, denom);
-
-            if denom == 0 {
-                prop_assert!(floor_res.is_none());
-                prop_assert!(ceil_res.is_none());
-                return Ok(());
+            let got = fp_div(a, b);
+            prop_assert_eq!(got, expected_fp_div(a, b), "a={} b={}", a, b);
+            if let Ok(q) = got {
+                prop_assert!(sign_is_consistent(q, a, b), "wrapped sign: a={} b={} q={}", a, b, q);
+                // Division identity: q * b + r == a * SCALAR, |r| < |b|, and r
+                // has the dividend's sign (truncation toward zero).
+                let scaled = a * SCALAR; // fits: fp_div returned Ok
+                let qb = q.checked_mul(b);
+                prop_assert!(qb.is_some(), "q*b overflowed: a={} b={} q={}", a, b, q);
+                let r = scaled - qb.unwrap();
+                prop_assert!(r.unsigned_abs() < b.unsigned_abs());
+                prop_assert!(r == 0 || ((r < 0) == (scaled < 0)));
             }
+        }
 
-            let (hi, lo) = mul_u128_wide(a, b);
-            if hi == 0 {
-                let expected_floor = lo / denom;
-                let expected_ceil = if lo % denom == 0 {
-                    expected_floor
-                } else {
-                    expected_floor + 1
-                };
-                prop_assert_eq!(floor_res, Some(expected_floor));
-                prop_assert_eq!(ceil_res, Some(expected_ceil));
-            } else if hi >= denom {
-                // True quotient is >= 2^128, so it cannot fit in u128.
-                prop_assert!(floor_res.is_none());
-                prop_assert!(ceil_res.is_none());
-            } else if let (Some(f), Some(c)) = (floor_res, ceil_res) {
-                // If the helper supports intermediate > u128, floor and ceil must stay ordered.
-                prop_assert!(f <= c);
-                prop_assert!(c - f <= 1);
+        #[test]
+        fn fuzz_fp_div_by_zero_is_always_rejected(a in i128_boundary_strategy()) {
+            prop_assert_eq!(fp_div(a, 0), Err(MathError::DivisionByZero));
+        }
+
+        #[test]
+        fn fuzz_fp_add_sub_never_wrap(
+            a in i128_boundary_strategy(),
+            b in i128_boundary_strategy(),
+        ) {
+            match fp_add(a, b) {
+                Ok(sum) => {
+                    prop_assert_eq!(Some(sum), a.checked_add(b));
+                    prop_assert_eq!(fp_sub(sum, b), Ok(a));
+                }
+                Err(e) => {
+                    prop_assert_eq!(e, MathError::Overflow);
+                    prop_assert!(a.checked_add(b).is_none());
+                }
             }
+            match fp_sub(a, b) {
+                Ok(diff) => {
+                    prop_assert_eq!(Some(diff), a.checked_sub(b));
+                    prop_assert_eq!(fp_add(diff, b), Ok(a));
+                }
+                Err(e) => {
+                    prop_assert_eq!(e, MathError::Underflow);
+                    prop_assert!(a.checked_sub(b).is_none());
+                }
+            }
+        }
+
+        #[test]
+        fn fuzz_fp_mul_by_one_and_div_by_one_are_identity(
+            a in -MAX_DIVIDEND..=MAX_DIVIDEND,
+        ) {
+            prop_assert_eq!(fp_mul(a, SCALAR), Ok(a));
+            prop_assert_eq!(fp_div(a, SCALAR), Ok(a));
         }
     }
 }
