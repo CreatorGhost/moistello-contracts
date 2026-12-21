@@ -23,6 +23,9 @@ mod test_arithmetic_review;
 mod test_query_helpers;
 
 #[cfg(test)]
+mod test_circle_pr501;
+
+#[cfg(test)]
 mod tests {
     use soroban_sdk::{Address, Env};
 
