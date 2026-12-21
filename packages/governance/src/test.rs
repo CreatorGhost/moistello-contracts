@@ -656,4 +656,36 @@ mod tests {
         let proposal = client.get_proposal(&proposal_id);
         assert_eq!(proposal.votes_for, 1);
     }
+
+    #[test]
+    fn test_timelock_and_cancellation_window() {
+        let env = Env::default();
+        let (client, admin) = setup(&env);
+        let config = create_config();
+        let action = pause_test_action(&env, &admin);
+        let description = BytesN::from_array(&env, &[8u8; 32]);
+        let proposal_id =
+            client.create_proposal(&admin, &config.proposal_deposit, &action, &description);
+
+        let voter = Address::generate(&env);
+        client.cast_vote(&voter, &proposal_id, &VoteType::For);
+
+        // Cannot execute before voting period & timelock
+        assert!(client.try_execute(&proposal_id).is_err());
+
+        // Advance past voting period and timelock delay
+        env.ledger().with_mut(|li| {
+            li.timestamp += config.voting_period_seconds + config.timelock_seconds + 1;
+        });
+        client.execute(&proposal_id);
+
+        // Cancelled proposal cannot be executed
+        let proposal_id_2 =
+            client.create_proposal(&admin, &config.proposal_deposit, &action, &description);
+        client.cancel_proposal(&admin, &proposal_id_2);
+        env.ledger().with_mut(|li| {
+            li.timestamp += config.voting_period_seconds + config.timelock_seconds + 1;
+        });
+        assert!(client.try_execute(&proposal_id_2).is_err());
+    }
 }

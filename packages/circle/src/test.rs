@@ -2602,3 +2602,109 @@ fn test_refund_losing_bids_fifty_bidders_in_batches() {
         assert_eq!(token_client.balance(&bidder), deposit);
     }
 }
+
+#[test]
+fn test_strike_accumulation_and_removal_threshold() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let mut config = create_config(&env);
+    config.max_members = 2u32;
+    config.total_rounds = 4u32;
+    config.max_strikes = 2u32;
+    config.contribution_deadline_seconds = 1000u64;
+    config.grace_period_seconds = 500u64;
+    let (token, client) = setup_test_env(&env, &mut config);
+
+    let m1 = Address::generate(&env);
+    let m2 = Address::generate(&env);
+    mint_tokens(&env, &token, &m1, 10_000_0000000i128);
+    mint_tokens(&env, &token, &m2, 10_000_0000000i128);
+
+    client.join(&m1);
+    client.join(&m2);
+
+    // Round 0: m1 contributes within grace period (1000 + 400 <= 1500) -> no strike
+    env.ledger().with_mut(|li| {
+        li.timestamp = 1400;
+    });
+    client.contribute(&m1);
+    client.contribute(&m2);
+    let res = client.try_report_late(&m2, &m1, &0u32);
+    assert!(res.is_err(), "contribution inside grace period must not allow strike");
+
+    // Round 1: m1 contributes after grace period -> 1st strike, not removed (< max_strikes=2)
+    env.ledger().with_mut(|li| {
+        li.timestamp = 2000;
+    });
+    client.contribute(&m1);
+    client.contribute(&m2);
+    client.report_late(&m2, &m1, &1u32);
+
+    let members = client.get_members();
+    let m1_info = (0..members.len())
+        .map(|i| members.get(i).unwrap())
+        .find(|m| m.address == m1)
+        .unwrap();
+    assert_eq!(m1_info.strikes, 1u32);
+    assert_ne!(m1_info.status, circle::types::MEMBER_DEFAULTED);
+
+    // Round 2: m1 contributes after grace period -> 2nd strike, reaches max_strikes=2 -> removed/defaulted
+    env.ledger().with_mut(|li| {
+        li.timestamp = 3000;
+    });
+    client.contribute(&m1);
+    client.contribute(&m2);
+    client.report_late(&m2, &m1, &2u32);
+
+    let members_after = client.get_members();
+    let m1_after = (0..members_after.len())
+        .map(|i| members_after.get(i).unwrap())
+        .find(|m| m.address == m1)
+        .unwrap();
+    assert_eq!(m1_after.strikes, 2u32);
+    assert_eq!(m1_after.status, circle::types::MEMBER_DEFAULTED);
+}
+
+#[test]
+fn test_late_fee_calculation_and_distribution() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    for (bps, expected_fee) in [(0u32, 0i128), (500u32, 5_0000000i128), (1000u32, 10_0000000i128)] {
+        let mut config = create_config(&env);
+        config.max_members = 2u32;
+        config.total_rounds = 2u32;
+        config.contribution_amount = 100_0000000i128;
+        config.penalty_bps = bps;
+        config.contribution_deadline_seconds = 1000u64;
+        config.grace_period_seconds = 500u64;
+        let (token, client) = setup_test_env(&env, &mut config);
+        let token_client = soroban_sdk::token::Client::new(&env, &token);
+
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        let initial = 1_000_0000000i128;
+        mint_tokens(&env, &token, &m1, initial);
+        mint_tokens(&env, &token, &m2, initial);
+
+        client.join(&m1);
+        client.join(&m2);
+
+        // Round 0: within grace period -> no fee
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1200;
+        });
+        client.contribute(&m1);
+        assert_eq!(token_client.balance(&m1), initial - config.contribution_amount);
+        client.contribute(&m2);
+
+        // Round 1: after grace period -> exact integer fee charged
+        env.ledger().with_mut(|li| {
+            li.timestamp = 2500;
+        });
+        let before = token_client.balance(&m1);
+        client.contribute(&m1);
+        let after = token_client.balance(&m1);
+        assert_eq!(before - after, config.contribution_amount + expected_fee);
+    }
+}
