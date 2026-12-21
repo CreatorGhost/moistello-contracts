@@ -1,7 +1,4 @@
 use soroban_sdk::{contracterror, contracttype, Address, BytesN, String};
-/// Hard ceiling on circle size. The payout bitmap is a `u128` and the highest
-/// reputation tier (DIAMOND) allows 100 members, so no circle may exceed it.
-pub const MAX_CIRCLE_MEMBERS: u32 = 100;
 pub const PAYOUT_RANDOM: u32 = 0;
 pub const PAYOUT_FIXED: u32 = 1;
 pub const PAYOUT_AUCTION: u32 = 2;
@@ -17,103 +14,20 @@ pub const MEMBER_DEFAULTED: u32 = 2;
 pub const RESOLVE_DISMISS: u32 = 1;
 pub const RESOLVE_PENALIZE: u32 = 2;
 pub const RESOLVE_FORCE_PAYOUT: u32 = 3;
-pub const RESOLVE_REFUND: u32 = 4;
+pub const AUCTION_MODE_ENGLISH: u32 = 0;
+pub const AUCTION_MODE_DUTCH: u32 = 1;
+/// Issue #332: full-scale time weight, expressed in basis points (10_000 bps = 1.0x).
+pub const TIME_WEIGHT_BPS_MAX: u64 = 10_000;
 #[contracttype]
 #[derive(Clone, Debug)]
-pub struct CircleConfig {
-    pub organizer: Address,
-    pub token: Address,
-    pub name: String,
-    pub contribution_amount: i128,
-    pub max_members: u32,
-    pub payout_type: u32,
-    pub total_rounds: u32,
-    pub contribution_deadline_seconds: u64,
-    pub min_moi_score: u32,
-    pub collateral_amount: i128,
-    pub penalty_bps: u32,
-    pub grace_period_seconds: u64,
-    pub max_strikes: u32,
-    pub slug: String,
-    /// #478 — Largest single treasury withdrawal the organizer may request.
-    pub max_withdrawal_per_tx: i128,
-    /// #478 — Maximum treasury withdrawal allowed per rolling UTC day.
-    pub daily_withdrawal_limit: i128,
-    /// #466 — Minimum elapsed circle duration before a payout may run.
-    pub min_duration_seconds: u64,
-}
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct Circle {
-    pub id: Address,
-    pub token: Address,
-    pub name: String,
-    pub organizer: Address,
-    pub factory: Address,
-    pub contribution_amount: i128,
-    pub max_members: u32,
-    pub member_count: u32,
-    pub payout_type: u32,
-    pub total_rounds: u32,
-    pub current_round: u32,
-    pub status: u32,
-    pub started_at: u64,
-    pub created_at: u64,
-    pub contribution_deadline_seconds: u64,
-    pub min_moi_score: u32,
-    pub collateral_amount: i128,
-    pub penalty_bps: u32,
-    pub grace_period_seconds: u64,
-    pub max_strikes: u32,
-    pub payout_bitmap: u128,
-    pub total_payouts: i128,
-    pub total_fees: i128,
-    pub slug: String,
-    pub health_score: u32,
-    pub max_withdrawal_per_tx: i128,
-    pub daily_withdrawal_limit: i128,
-    pub min_duration_seconds: u64,
-}
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct Member {
-    pub address: Address,
-    pub position: u32,
-    pub joined_at: u64,
-    pub strikes: u32,
-    pub status: u32,
-    pub exited_at: u64,
-    pub total_contributions: i128,
-    pub total_received: i128,
-}
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct Contribution {
-    pub member: Address,
-    pub round: u32,
-    pub amount: i128,
-    pub timestamp: u64,
-    pub on_time: bool,
-    pub time_weight: u64,
-}
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct PayoutRecipient {
+pub struct PayoutFailed {
     pub recipient: Address,
     pub round: u32,
     pub amount: i128,
-    pub fee: i128,
-    pub payout_type: u32,
-    pub timestamp: u64,
+    pub reason_code: u32,
 }
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RoundFeeLedger {
-    pub round: u32,
-    pub payout_fee: i128,
-    pub late_penalty_fee: i128,
-    pub total_fee: i128,
-}
+/// #351: emitted when a circle completes and all active members receive a
+/// reputation graduation boost via the reputation registry.
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct AuctionBid {
@@ -160,15 +74,6 @@ pub struct DisputeEntry {
     pub resolved_by: Address,
 }
 #[contracttype]
-#[derive(Clone, Debug)]
-pub struct DisputeResolutionRecord {
-    pub raised_by: Address,
-    pub resolution: u32,
-    pub outcome_code: u32,
-    pub resolved_by: Address,
-    pub resolved_at: u64,
-}
-#[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Circle,
@@ -180,7 +85,6 @@ pub enum DataKey {
     Bids,
     Votes,
     Dispute,
-    DisputeResolution,
     FeeBps,
     Treasury,
     Allowlist,
@@ -197,34 +101,11 @@ pub enum DataKey {
     /// Winner of a resolved English auction for this round. Presence means
     /// losing-bid refunds may begin.
     AuctionWinner(u32),
-    /// #478 — UTC day index of the current treasury withdrawal window.
-    WithdrawalDay,
-    /// #478 — Amount already withdrawn by the organizer in that window.
-    WithdrawalAmount,
-    /// #325: holds the round number most recently swept by
-    /// `check_contribution_deadline`. Kept as a single instance entry rather
-    /// than one persistent entry per round, because a sweep resolves the round
-    /// immediately and long-running circles would otherwise accumulate an
-    /// entry per round against the ledger-entry budget.
-    RoundEnforced,
-    /// #503: members struck in a given round, mapped to the number of strikes
-    /// recorded against that round. A strike belongs to the round it was
-    /// recorded in, so a member who was struck in round N is barred from
-    /// re-entering round N but may still contribute to later rounds.
-    ///
-    /// The entry is only created for rounds in which a strike actually
-    /// happened, so a well-behaved circle never pays for it.
-    RoundStrikes(u32),
-    /// #406: Pre-computed total tokens contributed for `round` (write-time optimization).
-    RoundTotalContributed(u32),
-    /// #406: Pre-computed list of contributors for `round` (write-time optimization).
-    RoundContributors(u32),
-    /// #406: O(1) single-entry contribution flag per member per round.
-    MemberContributed(Address, u32),
-    /// #406: O(1) member status lookup avoiding full Vec<Member> deserialization.
-    MemberStatus(Address),
-    /// #357: Mutable circle description metadata.
-    Description,
+    /// Issue #326: O(1) `(member, round) -> contributed` uniqueness index used
+    /// to reject a second contribution for the same round before any transfer
+    /// happens. It is a derived index over `Contributions` and is rebuilt
+    /// lazily on first write if it is missing (documented migration path).
+    ContributionIndex,
 }
 pub use common::types::ErrorEnvelope;
 #[contracterror]
@@ -269,75 +150,29 @@ pub enum CircleError {
     OracleUnavailable = 37,
     NotImplemented = 38,
     ZeroPayoutAmount = 39,
-    /// #478 — Single treasury withdrawal above the configured per-tx cap.
-    WithdrawalCapExceeded = 40,
-    /// #478 — Daily treasury withdrawal allowance exhausted.
-    DailyWithdrawalLimitExceeded = 41,
-    /// #466 — Payout attempted before the minimum circle duration elapsed.
-    CircleDurationTooShort = 42,
     PayoutAlreadyScheduled = 59,
     DutchAuctionNotConfigured = 60,
     DutchAuctionExpired = 61,
     InvalidDutchConfig = 62,
     /// Losing-bid refunds were requested before the auction winner was recorded.
     AuctionNotResolved = 63,
-    /// #329: the round cannot be resolved yet because at least one active
-    /// member has not contributed and the contribution window is still open.
-    InvalidContributionRound = 64,
-    /// #325: deadline enforcement was requested before the round's
-    /// contribution window (deadline plus grace) had actually closed.
-    DeadlineNotPassed = 65,
-    /// #323: a guarded entry point was re-entered while already executing.
-    /// Defence in depth only — the Soroban host already prohibits re-entering
-    /// a contract that is on the call stack, so this should be unreachable
-    /// while that host policy holds. See the module docs in `contract.rs`.
-    ReentrantCall = 66,
-    /// #503: the member already holds a strike recorded against the round
-    /// they are trying to contribute to, so they may not re-enter it.
-    AlreadyStruck = 67,
-    AlreadyInitialized = 68,
-    // #350: explicit over/underpayment errors
-    Overpayment = 69,
-    Underpayment = 70,
-    // #348: transfer failure
-    TransferFailed = 71,
-    // #357: immutable fields cannot be updated
-    MetadataImmutable = 72,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-pub struct ErrorContext {
-    pub details: String,
-    pub request_id: u64,
+    /// Issue #340: a dispute was raised (or a resolution was attempted) without
+    /// a non-zero evidence commitment. An all-zero hash is not a commitment to
+    /// any evidence and is rejected rather than treated as "no evidence".
+    EvidenceRequired = 64,
+    /// Issue #340: the supplied evidence preimage does not hash to the
+    /// commitment stored on the dispute.
+    EvidenceMismatch = 65,
 }
 
 impl CircleError {
-    /// Converts this error into a caller-facing `ErrorEnvelope` using the
-    /// variant's numeric code and message.
-    pub fn to_envelope(&self, env: &soroban_sdk::Env, ctx: ErrorContext) -> ErrorEnvelope {
-        let (code, msg) = self.code_and_message();
-        ErrorEnvelope {
-            code,
-            message: String::from_str(env, msg),
-            details: ctx.details,
-            request_id: ctx.request_id,
-        }
-    }
-
-    fn code_and_message(&self) -> (u32, &'static str) {
-        if let Some(res) = self.core_code_and_message() {
-            return res;
-        }
-        if let Some(res) = self.extended_code_and_message() {
-            return res;
-        }
-        self.auction_and_round_code_and_message()
-            .unwrap_or((0, "Unknown error"))
-    }
-
-    fn core_code_and_message(&self) -> Option<(u32, &'static str)> {
-        let res = match self {
+    pub fn to_envelope(
+        &self,
+        env: &soroban_sdk::Env,
+        details: &str,
+        request_id: u64,
+    ) -> ErrorEnvelope {
+        let (code, msg) = match self {
             CircleError::NotInitialized => (1, "Circle not initialized"),
             CircleError::NotActive => (2, "Circle not active"),
             CircleError::CircleFull => (3, "Circle is full"),
@@ -359,13 +194,6 @@ impl CircleError {
             CircleError::PayoutAlreadyExecuted => (19, "Payout already executed"),
             CircleError::InvalidPayoutType => (20, "Invalid payout type"),
             CircleError::InvalidRound => (21, "Invalid round"),
-            _ => return None,
-        };
-        Some(res)
-    }
-
-    fn extended_code_and_message(&self) -> Option<(u32, &'static str)> {
-        let res = match self {
             CircleError::ContributionMismatch => (22, "Contribution mismatch"),
             CircleError::CircleNotFull => (23, "Circle not full"),
             CircleError::NotEnoughVotes => (24, "Not enough votes"),
@@ -384,37 +212,17 @@ impl CircleError {
             CircleError::OracleUnavailable => (37, "Oracle unavailable"),
             CircleError::NotImplemented => (38, "Not implemented"),
             CircleError::ZeroPayoutAmount => (39, "Zero payout amount"),
-            CircleError::WithdrawalCapExceeded => (40, "Withdrawal cap exceeded"),
-            CircleError::DailyWithdrawalLimitExceeded => (41, "Daily withdrawal limit exceeded"),
-            CircleError::CircleDurationTooShort => (42, "Circle duration too short"),
-            _ => return None,
-        };
-        Some(res)
-    }
-
-    fn auction_and_round_code_and_message(&self) -> Option<(u32, &'static str)> {
-        let res = match self {
             CircleError::PayoutAlreadyScheduled => (59, "Payout already scheduled"),
             CircleError::DutchAuctionNotConfigured => (60, "Dutch auction not configured"),
             CircleError::DutchAuctionExpired => (61, "Dutch auction expired"),
             CircleError::InvalidDutchConfig => (62, "Invalid Dutch auction config"),
             CircleError::AuctionNotResolved => (63, "Auction not resolved"),
-            CircleError::InvalidContributionRound => (64, "Round has outstanding contributions"),
-            CircleError::DeadlineNotPassed => (65, "Contribution deadline not passed"),
-            CircleError::ReentrantCall => (66, "Reentrant call rejected"),
-            CircleError::AlreadyStruck => (67, "Member already struck"),
-            CircleError::AlreadyInitialized => (68, "Circle already initialized"),
-            CircleError::Overpayment => (69, "Amount exceeds expected contribution"),
-            CircleError::Underpayment => (70, "Amount is less than expected contribution"),
-            CircleError::TransferFailed => (71, "Token transfer failed"),
-            CircleError::MetadataImmutable => (72, "Field cannot be updated after circle creation"),
-            _ => return None,
+            CircleError::EvidenceRequired => (64, "Dispute evidence required"),
+            CircleError::EvidenceMismatch => (65, "Dispute evidence hash mismatch"),
         };
-        Some(res)
+        ErrorEnvelope::new(env, code, msg, details, request_id)
     }
 
-    /// Maps a numeric error code back to its variant. Returns `None` for an
-    /// unknown code.
     pub fn from_code(code: u32) -> Option<Self> {
         match code {
             1 => Some(CircleError::NotInitialized),
@@ -456,23 +264,13 @@ impl CircleError {
             37 => Some(CircleError::OracleUnavailable),
             38 => Some(CircleError::NotImplemented),
             39 => Some(CircleError::ZeroPayoutAmount),
-            40 => Some(CircleError::WithdrawalCapExceeded),
-            41 => Some(CircleError::DailyWithdrawalLimitExceeded),
-            42 => Some(CircleError::CircleDurationTooShort),
             59 => Some(CircleError::PayoutAlreadyScheduled),
             60 => Some(CircleError::DutchAuctionNotConfigured),
             61 => Some(CircleError::DutchAuctionExpired),
             62 => Some(CircleError::InvalidDutchConfig),
             63 => Some(CircleError::AuctionNotResolved),
-            64 => Some(CircleError::InvalidContributionRound),
-            65 => Some(CircleError::DeadlineNotPassed),
-            66 => Some(CircleError::ReentrantCall),
-            67 => Some(CircleError::AlreadyStruck),
-            68 => Some(CircleError::AlreadyInitialized),
-            69 => Some(CircleError::Overpayment),
-            70 => Some(CircleError::Underpayment),
-            71 => Some(CircleError::TransferFailed),
-            72 => Some(CircleError::MetadataImmutable),
+            64 => Some(CircleError::EvidenceRequired),
+            65 => Some(CircleError::EvidenceMismatch),
             _ => None,
         }
     }
@@ -535,22 +333,26 @@ pub struct CircleCompleted {
 #[derive(Clone, Debug)]
 pub struct CircleCancelled {
     pub circle_id: Address,
-    pub cancelled_by: Address,
-    pub cancelled_at: u64,
+    pub member_count: u32,
+    pub total_payouts: i128,
+    pub boost_applied: bool,
 }
+/// #357: emitted when the organizer successfully updates mutable circle metadata.
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct DisputeRaised {
     pub member: Address,
     pub evidence_hash: BytesN<32>,
 }
+/// Issue #340: emitted by `verify_evidence` each time a candidate preimage is
+/// hashed and compared against the dispute's on-chain commitment, so the
+/// verification trail is auditable off-chain.
 #[contracttype]
 #[derive(Clone, Debug)]
-pub struct DisputeResolved {
-    pub member: Address,
-    pub resolution: u32,
-    pub outcome_code: u32,
-    pub resolved_by: Address,
+pub struct EvidenceVerified {
+    pub raised_by: Address,
+    pub evidence_hash: BytesN<32>,
+    pub verified: bool,
 }
 #[contracttype]
 #[derive(Clone, Debug)]
@@ -587,41 +389,68 @@ pub struct OracleFallbackUsed {
     pub primary_oracle: Address,
     pub fallback_oracle: Address,
 }
-/// Emitted when the deploying factory pushes protocol config into a circle.
 #[contracttype]
 #[derive(Clone, Debug)]
-pub struct FactoryConfigured {
-    pub factory: Address,
-    pub treasury: Address,
-    pub reputation_registry: Address,
-    pub fee_bps: u32,
-}
-/// #348: emitted when a token transfer in trigger_payout fails so listeners
-/// can detect the inconsistent state and initiate recovery.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct PayoutFailed {
-    pub recipient: Address,
+pub struct LatePenaltyApplied {
+    pub member: Address,
     pub round: u32,
-    pub amount: i128,
-    pub reason_code: u32,
+    pub penalty: i128,
 }
-/// #351: emitted when a circle completes and all active members receive a
-/// reputation graduation boost via the reputation registry.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum PayoutType {
+    Random = 0,
+    Fixed = 1,
+    Auction = 2,
+    Vote = 3,
+}
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum CircleStatus {
+    Pending = 0,
+    Active = 1,
+    Completed = 2,
+    Cancelled = 3,
+    Disputed = 4,
+}
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum MemberStatus {
+    Active = 0,
+    Exited = 1,
+    Defaulted = 2,
+}
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum DisputeResolution {
+    Dismiss = 1,
+    Penalize = 2,
+    ForcePayout = 3,
+    Refund = 4,
+}
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum CircleFrequency {
+    Daily = 0,
+    Weekly = 1,
+    Biweekly = 2,
+    Monthly = 3,
+}
 #[contracttype]
 #[derive(Clone, Debug)]
-pub struct CircleGraduated {
-    pub circle_id: Address,
-    pub member_count: u32,
-    pub total_payouts: i128,
-    pub boost_applied: bool,
+pub struct Referral {
+    pub referrer: Address,
+    pub referred: Address,
+    pub bonus_pct: u32,
+    pub timestamp: u64,
 }
-/// #357: emitted when the organizer successfully updates mutable circle metadata.
 #[contracttype]
 #[derive(Clone, Debug)]
-pub struct MetadataUpdated {
-    pub updater: Address,
-    pub field: soroban_sdk::String,
+pub struct Streak {
+    pub member: Address,
+    pub current_streak: u32,
+    pub longest_streak: u32,
+    pub last_round: u32,
 }
 #[contracttype]
 #[derive(Clone, Debug)]
