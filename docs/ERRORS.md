@@ -110,3 +110,95 @@ export function parseContractError(errCode: number, details = "", requestId = 0n
   return { code: errCode, message, details, request_id: requestId };
 }
 ```
+
+# Contract Error Codes & Recovery Guide
+
+On Soroban, `#[contracterror]` enums serialize on-chain as numeric `u32` codes inside host errors (`Error::FromContractError(code)`). This guide maps every package range, variant, CLI/SDK decoding format, and recovery action so engineers, indexers, and support operators can diagnose failures without inspecting Rust source files.
+
+## Allocation Policy
+
+- **Range partitioning:** Each crate owns a disjoint `u32` slice so cross-contract calls, RPC diagnostics, and indexer logs never collide.
+- **Immutability:** Never renumber or reuse a published numeric code. Deprecate obsolete variants in place and add new variants at the end of the package's slice.
+- **Source of truth:** Keep numeric discriminants synchronized with `#[contracterror]` definitions and enforced by unit tests in each crate.
+
+## Package Error Tables
+
+### `packages/common` (`1000–1999`)
+
+Shared fixed-point arithmetic, bounds checking, and cryptographic validation helpers.
+
+| Code | Variant | Meaning | Retryable? |
+| :--- | :--- | :--- | :--- |
+| `1001` | `MathOverflow` | Intermediate or final product/sum exceeded type bounds | No (rescale input) |
+| `1002` | `DivisionByZero` | Denominator or fee basis divisor evaluated to zero | No (fix params) |
+| `1003` | `InvalidPrecision` | Unsupported decimal scale or rounding mode | No (fix params) |
+| `1004` | `InvalidSignature` | Ed25519 signature, domain passphrase, or nonce check failed | Yes (re-sign) |
+
+### `packages/circle` (`2000–2999`)
+
+ROSCA lifecycle, membership, and round-transition invariants.
+
+| Code | Variant | Meaning | Retryable? |
+| :--- | :--- | :--- | :--- |
+| `2001` | `CircleNotFound` | Referenced circle ID does not exist in contract storage | No |
+| `2002` | `InvalidState` | Action is invalid for the circle's current lifecycle phase | Conditional (re-read state) |
+| `2003` | `MemberExists` | Account is already registered in the circle | No (idempotent check) |
+| `2004` | `RoundMismatch` | Submitted round index does not match the active ledger round | Yes (sync round) |
+
+### `packages/contributions` (`3000–3999`)
+
+Deposit windows, minimum amounts, and token allowance enforcement.
+
+| Code | Variant | Meaning | Retryable? |
+| :--- | :--- | :--- | :--- |
+| `3001` | `AlreadyContributed` | Member already fulfilled the current round's contribution | No (idempotent no-op) |
+| `3002` | `AmountBelowMinimum` | Contribution amount is smaller than the circle floor | No (adjust amount) |
+| `3003` | `WindowClosed` | Ledger timestamp/sequence is outside the deposit window | No (wait next round) |
+| `3004` | `AllowanceInsufficient` | Token allowance granted to the contract is below required transfer | Yes (after approval) |
+
+### `packages/payouts` (`4000–4999`)
+
+Distribution claims, quorum checks, and recipient validation.
+
+| Code | Variant | Meaning | Retryable? |
+| :--- | :--- | :--- | :--- |
+| `4001` | `NothingToClaim` | Caller or round has no undistributed balance available | No |
+| `4002` | `AlreadyClaimed` | Payout for this round/recipient was already settled | No (terminal success) |
+| `4003` | `QuorumNotMet` | Required vote or attestation threshold has not been reached | Yes (after quorum) |
+| `4004` | `InvalidRecipient` | Destination address is unapproved or malformed | No |
+
+### `packages/treasury` (`5000–5999`)
+
+Protocol pauses, timelocks, fee caps, and circuit breakers.
+
+| Code | Variant | Meaning | Retryable? |
+| :--- | :--- | :--- | :--- |
+| `5001` | `Paused` | Contract or subsystem is halted by governance | Yes (backoff / DLQ) |
+| `5002` | `TimelockActive` | Operation attempted before timelock expiration | Yes (after ETA) |
+| `5003` | `FeeCapExceeded` | Proposed fee exceeds configured basis-point ceiling | No |
+| `5004` | `CircuitBreakerOpen` | Automated anomaly guard tripped; manual review required | No (escalate) |
+
+### `packages/reputation` (`6000–6999`)
+
+Score updates, bounds, and snapshot reconciliation.
+
+| Code | Variant | Meaning | Retryable? |
+| :--- | :--- | :--- | :--- |
+| `6001` | `UnauthorizedUpdater` | Caller lacks permission to mutate reputation state | No |
+| `6002` | `ScoreOutOfBounds` | Resulting score falls outside allowed `[min, max]` range | No |
+| `6003` | `SnapshotConflict` | Epoch/root hash conflicts with previously committed snapshot | Conditional (re-index) |
+
+## CLI & SDK Decoding Examples
+
+### Stellar / Soroban CLI
+
+Simulation and submission failures typically surface as `HostError: Error(Contract, #<CODE>)` or `Status(ContractError(<CODE>))`:
+
+```bash
+# Extract numeric contract error codes from simulation or tx logs
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --source "$CALLER_ALIAS" \
+  --network testnet \
+  -- claim_payout --round 4 2>&1 \
+  | grep -oE '(Contract, #|ContractError\()[0-9]+'
