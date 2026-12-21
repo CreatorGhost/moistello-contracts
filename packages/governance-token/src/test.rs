@@ -935,4 +935,27 @@ mod tests {
         }
         assert_eq!(client.balance(&recipient), 200i128);
     }
+
+    #[test]
+    fn test_sep41_allowance_and_transfer_from_consistency() {
+        let env = Env::default();
+        let (admin, client) = setup(&env);
+        let owner = Address::generate(&env);
+        let spender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        env.mock_all_auths();
+
+        client.mint(&admin, &owner, &500i128);
+        client.approve(&owner, &spender, &300i128, &1000u32);
+        assert_eq!(client.allowance(&owner, &spender), 300i128);
+
+        client.transfer_from(&spender, &owner, &recipient, &200i128);
+        assert_eq!(client.allowance(&owner, &spender), 100i128);
+        assert_eq!(client.balance(&owner), 300i128);
+        assert_eq!(client.balance(&recipient), 200i128);
+
+        // Cannot transfer more than remaining allowance
+        assert!(client.try_transfer_from(&spender, &owner, &recipient, &200i128).is_err());
+        assert_eq!(client.allowance(&owner, &spender), 100i128);
+    }
 }
