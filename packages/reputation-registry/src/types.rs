@@ -54,6 +54,7 @@ pub enum ReputationError {
     ScoreNotFound = 5,
     InvalidScoreImpact = 6,
     Overflow = 7,
+    AlreadyInitialized = 8,
 }
 #[contracttype]
 #[derive(Clone, Debug)]

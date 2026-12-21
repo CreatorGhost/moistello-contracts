@@ -157,7 +157,7 @@ impl ReentrantToken {
         let target: Address = env.storage().instance().get(&symbol_short!("tgt")).unwrap();
         let round: u32 = env.storage().instance().get(&symbol_short!("rnd")).unwrap();
         let c = crate::CircleClient::new(&env, &target);
-        if let Ok(Ok(())) = c.try_contribute(&from, &amount, &round) {
+        if let Ok(Ok(Ok(()))) = c.try_contribute(&from, &amount, &round) {
             let n: u32 = env
                 .storage()
                 .instance()
@@ -248,7 +248,7 @@ fn test_round_does_not_advance_while_contributions_outstanding() {
 
     assert_eq!(
         client.try_trigger_payout(&admin, &0u32),
-        Err(Ok(CircleError::InvalidContributionRound)),
+        Err(Ok(CircleError::InvalidContributionRound.into())),
         "round 0 must not resolve while a member still owes a contribution"
     );
     assert_eq!(client.get_status().current_round, 0u32);
@@ -295,7 +295,7 @@ fn test_enforcement_refused_while_window_open() {
 
     assert_eq!(
         client.try_check_contribution_deadline(),
-        Err(Ok(CircleError::DeadlineNotPassed)),
+        Err(Ok(CircleError::DeadlineNotPassed.into())),
         "enforcement must be refused before the window shuts"
     );
     assert_eq!(strikes_of(&client, &members[1]), 0);
@@ -486,14 +486,14 @@ fn test_admin_payout_allowed_once_window_shuts() {
     // While the window is open the gate refuses.
     assert_eq!(
         client.try_trigger_payout(&admin, &0u32),
-        Err(Ok(CircleError::InvalidContributionRound))
+        Err(Ok(CircleError::InvalidContributionRound.into()))
     );
 
     // Once it shuts the gate lifts, so the round is no longer wedged.
     close_window(&env);
     assert_ne!(
         client.try_trigger_payout(&admin, &0u32),
-        Err(Ok(CircleError::InvalidContributionRound))
+        Err(Ok(CircleError::InvalidContributionRound.into()))
     );
 }
 
@@ -697,7 +697,7 @@ fn test_contribute_rejects_member_struck_in_round() {
     // strike-specific error rather than a generic "round is stale" rejection.
     assert_eq!(
         client.try_contribute(&members[1], &CONTRIBUTION, &0u32),
-        Err(Ok(CircleError::AlreadyStruck)),
+        Err(Ok(CircleError::AlreadyStruck.into())),
         "a member struck in round 0 must not re-enter round 0"
     );
 }
@@ -725,7 +725,7 @@ fn test_contribute_rejects_member_reported_late_in_round() {
     // Re-contributing the same round must be rejected with the typed error.
     assert_eq!(
         client.try_contribute(&members[1], &CONTRIBUTION, &0u32),
-        Err(Ok(CircleError::AlreadyStruck)),
+        Err(Ok(CircleError::AlreadyStruck.into())),
         "a member reported late in round 0 must not re-enter round 0"
     );
 }

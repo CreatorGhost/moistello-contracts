@@ -171,6 +171,38 @@ fn contribution(env: &Env, on_time: bool) -> Contribution {
 }
 
 #[test]
+fn health_score_of_a_perfect_circle_is_100() {
+    let env = Env::default();
+    let mut members: Vec<Member> = Vec::new(&env);
+    members.push_back(member(&env, MEMBER_ACTIVE));
+    let mut contributions: Vec<Contribution> = Vec::new(&env);
+    contributions.push_back(contribution(&env, true));
+
+    let r = calculate_health_score(&env, &members, &contributions);
+
+    assert_eq!(r.score, 100);
+}
+
+#[test]
+fn health_score_weights_late_payments_and_exits() {
+    let env = Env::default();
+    let mut members: Vec<Member> = Vec::new(&env);
+    members.push_back(member(&env, MEMBER_ACTIVE));
+    members.push_back(member(&env, MEMBER_EXITED));
+    let mut contributions: Vec<Contribution> = Vec::new(&env);
+    contributions.push_back(contribution(&env, true));
+    contributions.push_back(contribution(&env, false));
+
+    let r = calculate_health_score(&env, &members, &contributions);
+
+    // An exit is not a default, so only retention and on-time rate drop.
+    assert_eq!(r.completion_rate_bps, 10_000);
+    assert_eq!(r.member_retention_bps, 5_000);
+    // 50% * 40 + 100% * 35 + 50% * 25 = 67.5, truncated
+    assert_eq!(r.score, 67);
+}
+
+#[test]
 fn health_score_of_an_empty_circle_reports_full_rates() {
     let env = Env::default();
     let members: Vec<Member> = Vec::new(&env);
@@ -227,7 +259,9 @@ fn get_contributions_with_huge_page_arguments_returns_empty_without_overflow() {
     let env = Env::default();
     let (client, _admin, token, _id) = setup(&env);
     let m = Address::generate(&env);
+    let other = Address::generate(&env);
     client.join(&m);
+    client.join(&other);
     mint(&env, &token, &m, 100);
     client.contribute(&m, &100_i128, &0_u32);
 

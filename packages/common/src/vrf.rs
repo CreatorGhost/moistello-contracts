@@ -217,6 +217,17 @@ pub fn propose_key_rotation(
 /// * `VrfError::Unauthorized` if `caller` is not the stored owner
 /// * `VrfError::NoPendingRotation` if no rotation has been proposed
 /// * `VrfError::ActivationNotReady` if the activation delay has not elapsed
+/// Returns the current ledger timestamp from the Soroban environment.
+///
+/// Centralizes access to `env.ledger().timestamp()` so time-dependent business
+/// logic has a single audit point. Note: Stellar ledger timestamps are monotonic
+/// and set by validator consensus per close window (~5s). Small variations or
+/// drift within validator consensus bounds are expected and tolerated.
+#[inline]
+pub fn get_ledger_timestamp(env: &Env) -> u64 {
+    env.ledger().timestamp()
+}
+
 pub fn activate_key_rotation(env: &Env, caller: &Address) -> Result<(), VrfError> {
     caller.require_auth();
     let owner: Address = env
@@ -237,7 +248,7 @@ pub fn activate_key_rotation(env: &Env, caller: &Address) -> Result<(), VrfError
         .instance()
         .get(&PENDING_AT_KEY)
         .ok_or(VrfError::NoPendingRotation)?;
-    if env.ledger().timestamp() < activation_time {
+    if get_ledger_timestamp(env) < activation_time {
         return Err(VrfError::ActivationNotReady);
     }
     env.storage().instance().set(&ADMIN_KEY, &pending_key);
@@ -516,5 +527,372 @@ mod fold_hash_words_tests {
         }
         assert_eq!(fold_hash_words(&[0xFFu8; 32]), reference(&[0xFFu8; 32]));
     }
+
+    #[test]
+    fn test_get_ledger_timestamp_boundaries() {
+        let env = Env::default();
+        env.ledger().with_mut(|l| {
+            l.timestamp = 1000;
+        });
+        assert_eq!(get_ledger_timestamp(&env), 1000);
+
+        // Boundary: jump forward
+        env.ledger().with_mut(|l| {
+            l.timestamp = 1_000_000;
+        });
+        assert_eq!(get_ledger_timestamp(&env), 1_000_000);
+    }
 }
 
+#[cfg(test)]
+mod random_in_range_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Events as _};
+    use soroban_sdk::{contract, Env};
+
+    #[contract]
+    struct RangeTestContract;
+
+    fn setup() -> (Env, Address, Address) {
+        let env = Env::default();
+        let contract_id = env.register(RangeTestContract, ());
+        let owner = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            init_vrf(&env, None, &owner).unwrap();
+        });
+        (env, contract_id, owner)
+    }
+
+    // ── random_in_range coverage (#647) ────────────────────────────────────
+
+    #[test]
+    fn test_random_in_range_zero_max_returns_zero() {
+        let (env, contract_id, _owner) = setup();
+        env.as_contract(&contract_id, || {
+            assert_eq!(random_in_range(&env, 0, 1), Ok(0));
+        });
+    }
+
+    #[test]
+    fn test_random_in_range_within_bounds_and_updates_storage() {
+        let (env, contract_id, _owner) = setup();
+        let max = 10u32;
+
+        env.as_contract(&contract_id, || {
+            let val = random_in_range(&env, max, 1).unwrap();
+            assert!(val < max, "value must be in [0, max)");
+
+            // evaluate_vrf advances the nonce and counter.
+            let nonce: u32 = env
+                .storage()
+                .instance()
+                .get(&soroban_sdk::symbol_short!("vrf_nonce"))
+                .unwrap();
+            assert_eq!(nonce, 1);
+            let counter: u32 = env
+                .storage()
+                .instance()
+                .get(&soroban_sdk::symbol_short!("vrf_ctr"))
+                .unwrap();
+            assert_eq!(counter, 1);
+        });
+
+        // evaluate_vrf publishes VrfEvaluated + VrfFulfilled.
+        assert_eq!(
+            env.events().all().filter_by_contract(&contract_id).events().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_random_in_range_replay_nonce_fails() {
+        let (env, contract_id, _owner) = setup();
+        env.as_contract(&contract_id, || {
+            random_in_range(&env, 100, 5).unwrap();
+            assert_eq!(random_in_range(&env, 100, 5), Err(VrfError::Replay));
+            assert_eq!(random_in_range(&env, 100, 4), Err(VrfError::Replay));
+            // Strictly increasing nonce succeeds.
+            assert!(random_in_range(&env, 100, 6).is_ok());
+        });
+    }
+
+    #[test]
+    fn test_random_in_range_not_initialized_fails() {
+        let env = Env::default();
+        let contract_id = env.register(RangeTestContract, ());
+        env.as_contract(&contract_id, || {
+            assert_eq!(random_in_range(&env, 10, 1), Err(VrfError::NotInitialized));
+        });
+    }
+
+    #[test]
+    fn test_random_in_range_max_one_always_zero() {
+        let (env, contract_id, _owner) = setup();
+        env.as_contract(&contract_id, || {
+            for nonce in 1..5u32 {
+                assert_eq!(random_in_range(&env, 1, nonce), Ok(0));
+            }
+        });
+    }
+
+    // ── verify_vrf coverage (#645) ─────────────────────────────────────────
+
+    #[test]
+    fn test_verify_vrf_returns_false_when_uninitialized() {
+        let env = Env::default();
+        let contract_id = env.register(RangeTestContract, ());
+        let sig = BytesN::from_array(&env, &[0u8; 64]);
+        env.as_contract(&contract_id, || {
+            assert!(!verify_vrf(&env, 1, 0, 1, &sig));
+        });
+    }
+
+    #[test]
+    fn test_verify_vrf_returns_false_on_mismatched_output_or_counter() {
+        let env = Env::default();
+        let contract_id = env.register(RangeTestContract, ());
+        let owner = Address::generate(&env);
+        let admin_pk = BytesN::from_array(&env, &[7u8; 32]);
+        let sig = BytesN::from_array(&env, &[0u8; 64]);
+
+        env.as_contract(&contract_id, || {
+            init_vrf(&env, Some(admin_pk), &owner).unwrap();
+            let output = evaluate_vrf(&env, 1).unwrap();
+            // Wrong claimed output must fail verification without panicking.
+            assert!(!verify_vrf(&env, 1, output.wrapping_add(1), 1, &sig));
+            // Wrong counter must also fail verification without panicking.
+            assert!(!verify_vrf(&env, 1, output, 99, &sig));
+        });
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_verify_vrf_rejects_invalid_ed25519_signature_for_matching_output() {
+        let env = Env::default();
+        let contract_id = env.register(RangeTestContract, ());
+        let owner = Address::generate(&env);
+        let admin_pk = BytesN::from_array(&env, &[7u8; 32]);
+        let bad_sig = BytesN::from_array(&env, &[0u8; 64]);
+
+        env.as_contract(&contract_id, || {
+            init_vrf(&env, Some(admin_pk), &owner).unwrap();
+            let output = evaluate_vrf(&env, 1).unwrap();
+            let _ = verify_vrf(&env, 1, output, 1, &bad_sig);
+        });
+    }
+
+    // ── shuffle_positions coverage (#646) ──────────────────────────────────
+
+    #[test]
+    fn test_shuffle_positions_returns_bounded_indices_and_advances_state() {
+        let (env, contract_id, _owner) = setup();
+        let n = 5u32;
+
+        env.as_contract(&contract_id, || {
+            let positions = shuffle_positions(&env, n, 1).unwrap();
+            assert_eq!(positions.len(), n);
+            for idx in 0..n {
+                assert!(positions.get(idx).unwrap() < n);
+            }
+            let counter: u32 = env
+                .storage()
+                .instance()
+                .get(&soroban_sdk::symbol_short!("vrf_ctr"))
+                .unwrap();
+            assert_eq!(counter, n);
+        });
+
+        assert_eq!(
+            env.events().all().filter_by_contract(&contract_id).events().len(),
+            (n * 2) as usize
+        );
+    }
+
+    #[test]
+    fn test_shuffle_positions_rejects_uninitialized_replay_and_overflow() {
+        let env_uninit = Env::default();
+        let uninit_id = env_uninit.register(RangeTestContract, ());
+        env_uninit.as_contract(&uninit_id, || {
+            assert_eq!(shuffle_positions(&env_uninit, 3, 1), Err(VrfError::NotInitialized));
+        });
+
+        let (env, contract_id, _owner) = setup();
+        env.as_contract(&contract_id, || {
+            assert!(shuffle_positions(&env, 3, 10).is_ok());
+            // Reusing overlapping/older base_nonce must fail with Replay.
+            assert_eq!(shuffle_positions(&env, 3, 10), Err(VrfError::Replay));
+            // Nonce addition overflow must fail with Overflow.
+            assert_eq!(shuffle_positions(&env, 3, u32::MAX), Err(VrfError::Overflow));
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::{contract, Address, BytesN, Env};
+
+    #[contract]
+    struct VrfTestContract;
+
+    /// Registers a contract and initializes the VRF with a fresh owner, and an Ed25519 key when `with_admin`.
+    fn setup(with_admin: bool) -> (Env, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(VrfTestContract, ());
+        let owner = Address::generate(&env);
+        let admin_key = with_admin.then(|| BytesN::from_array(&env, &[3u8; 32]));
+        env.as_contract(&contract_id, || {
+            init_vrf(&env, admin_key.as_ref(), &owner).expect("first init should succeed");
+        });
+        (env, contract_id, owner)
+    }
+
+    #[test]
+    fn init_rejects_second_call() {
+        let (env, contract_id, owner) = setup(false);
+        env.as_contract(&contract_id, || {
+            assert_eq!(init_vrf(&env, None, &owner), Err(VrfError::AlreadyInitialized));
+        });
+    }
+
+    #[test]
+    fn evaluate_before_init_reports_not_initialized() {
+        let env = Env::default();
+        let contract_id = env.register(VrfTestContract, ());
+        env.as_contract(&contract_id, || {
+            assert_eq!(evaluate_vrf(&env, 1), Err(VrfError::NotInitialized));
+        });
+    }
+
+    #[test]
+    fn evaluate_advances_counter_and_rejects_non_increasing_seeds() {
+        let (env, contract_id, _) = setup(false);
+        env.as_contract(&contract_id, || {
+            assert!(evaluate_vrf(&env, 5).is_ok());
+            assert_eq!(evaluate_vrf(&env, 5), Err(VrfError::Replay));
+            assert_eq!(evaluate_vrf(&env, 4), Err(VrfError::Replay));
+            assert!(evaluate_vrf(&env, 6).is_ok());
+            assert_eq!(env.storage().instance().get::<_, u32>(&COUNTER_KEY), Some(2));
+        });
+    }
+
+    #[test]
+    fn propose_rotation_rejects_non_owner() {
+        let (env, contract_id, _) = setup(false);
+        let stranger = Address::generate(&env);
+        let new_key = BytesN::from_array(&env, &[7u8; 32]);
+        env.as_contract(&contract_id, || {
+            assert_eq!(
+                propose_key_rotation(&env, &stranger, &new_key, 10),
+                Err(VrfError::Unauthorized)
+            );
+        });
+    }
+
+    #[test]
+    fn activate_without_pending_rotation_is_rejected() {
+        let (env, contract_id, owner) = setup(false);
+        env.as_contract(&contract_id, || {
+            assert_eq!(
+                activate_key_rotation(&env, &owner),
+                Err(VrfError::NoPendingRotation)
+            );
+        });
+    }
+
+    #[test]
+    fn rotation_activates_only_after_delay_and_replaces_admin_key() {
+        let (env, contract_id, owner) = setup(false);
+        let new_key = BytesN::from_array(&env, &[9u8; 32]);
+        env.as_contract(&contract_id, || {
+            propose_key_rotation(&env, &owner, &new_key, 100).unwrap();
+            assert_eq!(
+                activate_key_rotation(&env, &owner),
+                Err(VrfError::ActivationNotReady)
+            );
+        });
+        env.ledger().with_mut(|li| li.timestamp = 100);
+        env.as_contract(&contract_id, || {
+            activate_key_rotation(&env, &owner).expect("activation after delay should succeed");
+            assert_eq!(
+                env.storage().instance().get::<_, BytesN<32>>(&ADMIN_KEY),
+                Some(new_key.clone())
+            );
+            assert!(!env.storage().instance().has(&PENDING_KEY));
+        });
+    }
+
+    #[test]
+    fn rotation_delay_overflow_is_reported() {
+        let (env, contract_id, owner) = setup(false);
+        env.ledger().with_mut(|li| li.timestamp = 1);
+        let new_key = BytesN::from_array(&env, &[1u8; 32]);
+        env.as_contract(&contract_id, || {
+            assert_eq!(
+                propose_key_rotation(&env, &owner, &new_key, u64::MAX),
+                Err(VrfError::Overflow)
+            );
+        });
+    }
+
+    #[test]
+    fn random_in_range_zero_max_returns_zero_without_init() {
+        let env = Env::default();
+        let contract_id = env.register(VrfTestContract, ());
+        env.as_contract(&contract_id, || {
+            assert_eq!(random_in_range(&env, 0, 1), Ok(0));
+        });
+    }
+
+    #[test]
+    fn random_in_range_stays_below_max() {
+        let (env, contract_id, _) = setup(false);
+        env.as_contract(&contract_id, || {
+            let value = random_in_range(&env, 10, 1).unwrap();
+            assert!(value < 10);
+        });
+    }
+
+    #[test]
+    fn shuffle_positions_returns_n_values_in_range() {
+        let (env, contract_id, _) = setup(false);
+        env.as_contract(&contract_id, || {
+            let positions = shuffle_positions(&env, 5, 1).unwrap();
+            assert_eq!(positions.len(), 5);
+            for i in 0..positions.len() {
+                assert!(positions.get(i).unwrap() < 5);
+            }
+        });
+    }
+
+    #[test]
+    fn shuffle_positions_rejects_reused_base_nonce() {
+        let (env, contract_id, _) = setup(false);
+        env.as_contract(&contract_id, || {
+            shuffle_positions(&env, 3, 1).unwrap();
+            assert_eq!(shuffle_positions(&env, 3, 1), Err(VrfError::Replay));
+        });
+    }
+
+    #[test]
+    fn verify_is_false_without_admin_key() {
+        let (env, contract_id, _) = setup(false);
+        let sig = BytesN::from_array(&env, &[0u8; 64]);
+        env.as_contract(&contract_id, || {
+            let output = evaluate_vrf(&env, 1).unwrap();
+            assert!(!verify_vrf(&env, 1, output, 0, &sig));
+        });
+    }
+
+    #[test]
+    fn verify_is_false_for_mismatched_output() {
+        let (env, contract_id, _) = setup(true);
+        let sig = BytesN::from_array(&env, &[0u8; 64]);
+        env.as_contract(&contract_id, || {
+            let output = evaluate_vrf(&env, 1).unwrap();
+            assert!(!verify_vrf(&env, 1, output.wrapping_add(1), 0, &sig));
+        });
+    }
+}

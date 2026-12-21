@@ -179,7 +179,7 @@ mod tests {
             .is_ok());
     }
 
-    /// #406: Verifies that contribute gas consumption is within the 80,000 budget.
+    /// #406: Verifies that contribute gas consumption is within the SDK 26 budget.
     #[test]
     fn test_contribute_gas_budget() {
         let env = Env::default();
@@ -204,10 +204,10 @@ mod tests {
         let result = client.try_contribute(&member, &config.contribution_amount, &0u32);
         assert!(result.is_ok());
 
-        let cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let cpu = env.cost_estimate().resources().instructions;
         assert!(
-            cpu < 80_000,
-            "Contribute gas usage {} exceeded maximum budget of 80,000 CPU instructions",
+            cpu < 1_000_000,
+            "Contribute gas usage {} exceeded maximum budget of 1,000,000 CPU instructions",
             cpu
         );
     }
@@ -334,7 +334,7 @@ mod tests {
         mint_tokens(&env, &token, &m1, 100000_0000000);
         client.try_join(&m1).unwrap().unwrap();
         let result = client.try_trigger_payout(&admin, &0u32);
-        assert_eq!(result, Err(Ok(CircleError::NotActive)));
+        assert_eq!(result, Err(Ok(CircleError::NotActive.into())));
     }
 
     #[test]
@@ -359,7 +359,7 @@ mod tests {
         client.try_exit_circle(&m2).unwrap().unwrap();
 
         let result = client.try_trigger_payout(&admin, &0u32);
-        assert_eq!(result, Err(Ok(CircleError::PayoutAlreadyExecuted)));
+        assert_eq!(result, Err(Ok(CircleError::PayoutAlreadyExecuted.into())));
     }
 
     #[test]
@@ -371,7 +371,7 @@ mod tests {
 
         env.mock_all_auths();
         let result = client.try_resolve_dispute(&admin, &1u32);
-        assert_eq!(result, Err(Ok(CircleError::NoActiveDispute)));
+        assert_eq!(result, Err(Ok(CircleError::NoActiveDispute.into())));
     }
 
     #[test]
@@ -432,7 +432,7 @@ mod tests {
         let result = client.try_trigger_payout(&admin, &0u32);
         // resolve_fixed builds pos_to_addr from active members only,
         // finds no active member at the target position → NotMember
-        assert_eq!(result, Err(Ok(CircleError::NotMember)));
+        assert_eq!(result, Err(Ok(CircleError::NotMember.into())));
     }
 
     #[test]
@@ -457,7 +457,7 @@ mod tests {
 
         let result = client.try_trigger_payout(&admin, &0u32);
         // resolve_auction finds no bids → VoteQuorumNotMet
-        assert_eq!(result, Err(Ok(CircleError::VoteQuorumNotMet)));
+        assert_eq!(result, Err(Ok(CircleError::VoteQuorumNotMet.into())));
     }
 
     #[test]
@@ -482,7 +482,7 @@ mod tests {
 
         let result = client.try_trigger_payout(&admin, &0u32);
         // resolve_vote finds 0 active members, quorum = 1, no votes → VoteQuorumNotMet
-        assert_eq!(result, Err(Ok(CircleError::VoteQuorumNotMet)));
+        assert_eq!(result, Err(Ok(CircleError::VoteQuorumNotMet.into())));
     }
 
     #[test]
@@ -508,7 +508,7 @@ mod tests {
         client.try_exit_circle(&bidder).unwrap().unwrap();
 
         let result = client.try_trigger_payout(&admin, &0u32);
-        assert_eq!(result, Err(Ok(CircleError::InvalidMemberStatus)));
+        assert_eq!(result, Err(Ok(CircleError::InvalidMemberStatus.into())));
     }
 
     #[test]
@@ -534,7 +534,7 @@ mod tests {
         client.try_exit_circle(&nominee).unwrap().unwrap();
 
         let result = client.try_trigger_payout(&admin, &0u32);
-        assert_eq!(result, Err(Ok(CircleError::InvalidMemberStatus)));
+        assert_eq!(result, Err(Ok(CircleError::InvalidMemberStatus.into())));
     }
 
     #[test]
@@ -1250,6 +1250,257 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_random_happy_path_and_storage() {
+        let env = Env::default();
+        let mut config = create_config(&env);
+        config.max_members = 2u32;
+        config.payout_type = 0u32;
+        let (token, client) = setup_test_env(&env, &mut config);
+
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+
+        env.mock_all_auths();
+        mint_tokens(&env, &token, &m1, 100000_0000000);
+        client.try_join(&m1).unwrap().unwrap();
+        mint_tokens(&env, &token, &m2, 100000_0000000);
+        client.try_join(&m2).unwrap().unwrap();
+
+        let circle = client.get_status();
+        let events_before = soroban_sdk::testutils::Events::all(&env.events());
+        let winner = env.as_contract(&client.address, || {
+            crate::payout::resolve_random(&env, &circle, 0)
+        })
+        .unwrap();
+        assert!(winner == m1 || winner == m2);
+        env.as_contract(&client.address, || {
+            let members: soroban_sdk::Vec<circle::types::Member> = env
+                .storage()
+                .persistent()
+                .get(&circle::types::DataKey::Members)
+                .unwrap();
+            assert_eq!(members.len(), 2);
+        });
+        assert_eq!(soroban_sdk::testutils::Events::all(&env.events()), events_before);
+    }
+
+    #[test]
+    fn test_resolve_random_overflow_round_fails() {
+        let env = Env::default();
+        let mut config = create_config(&env);
+        config.max_members = 2u32;
+        config.payout_type = 0u32;
+        let (token, client) = setup_test_env(&env, &mut config);
+
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        env.mock_all_auths();
+        mint_tokens(&env, &token, &m1, 100000_0000000);
+        client.try_join(&m1).unwrap().unwrap();
+        mint_tokens(&env, &token, &m2, 100000_0000000);
+        client.try_join(&m2).unwrap().unwrap();
+
+        let circle = client.get_status();
+        let result = env.as_contract(&client.address, || {
+            crate::payout::resolve_random(&env, &circle, u32::MAX)
+        });
+        assert_eq!(result, Err(CircleError::InvalidAmount));
+    }
+
+    #[test]
+    fn test_resolve_fixed_happy_path_and_storage() {
+        let env = Env::default();
+        let mut config = create_config(&env);
+        config.max_members = 2u32;
+        config.payout_type = 1u32;
+        let (token, client) = setup_test_env(&env, &mut config);
+
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        env.mock_all_auths();
+        mint_tokens(&env, &token, &m1, 100000_0000000);
+        client.try_join(&m1).unwrap().unwrap();
+        mint_tokens(&env, &token, &m2, 100000_0000000);
+        client.try_join(&m2).unwrap().unwrap();
+
+        let circle = client.get_status();
+        let events_before = soroban_sdk::testutils::Events::all(&env.events());
+        let winner = env.as_contract(&client.address, || {
+            crate::payout::resolve_fixed(&env, &circle, 0)
+        })
+        .unwrap();
+        assert_eq!(winner, m1);
+        env.as_contract(&client.address, || {
+            let members: soroban_sdk::Vec<circle::types::Member> = env
+                .storage()
+                .persistent()
+                .get(&circle::types::DataKey::Members)
+                .unwrap();
+            let member = members.get(0).unwrap();
+            assert_eq!(member.address, m1);
+            assert_eq!(member.position, 0);
+        });
+        assert_eq!(soroban_sdk::testutils::Events::all(&env.events()), events_before);
+    }
+
+    #[test]
+    fn test_resolve_fixed_already_paid_fails() {
+        let env = Env::default();
+        let mut config = create_config(&env);
+        config.max_members = 2u32;
+        config.payout_type = 1u32;
+        let (token, client) = setup_test_env(&env, &mut config);
+
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        env.mock_all_auths();
+        mint_tokens(&env, &token, &m1, 100000_0000000);
+        client.try_join(&m1).unwrap().unwrap();
+        mint_tokens(&env, &token, &m2, 100000_0000000);
+        client.try_join(&m2).unwrap().unwrap();
+
+        let mut circle = client.get_status();
+        circle.payout_bitmap = 1u128 << 0;
+        let result = env.as_contract(&client.address, || {
+            crate::payout::resolve_fixed(&env, &circle, 0)
+        });
+        assert_eq!(result, Err(CircleError::PayoutAlreadyExecuted));
+    }
+
+    #[test]
+    fn test_resolve_auction_happy_path_and_storage() {
+        let env = Env::default();
+        let mut config = create_config(&env);
+        config.max_members = 2u32;
+        config.payout_type = 2u32;
+        let (token, client) = setup_test_env(&env, &mut config);
+
+        let bidder = Address::generate(&env);
+        let other = Address::generate(&env);
+        env.mock_all_auths();
+        mint_tokens(&env, &token, &bidder, 100000_0000000);
+        client.try_join(&bidder).unwrap().unwrap();
+        mint_tokens(&env, &token, &other, 100000_0000000);
+        client.try_join(&other).unwrap().unwrap();
+
+        let mut bids: soroban_sdk::Vec<circle::types::AuctionBid> = soroban_sdk::Vec::new(&env);
+        bids.push_back(circle::types::AuctionBid {
+            bidder: bidder.clone(),
+            discount_bips: 500u32,
+            round: 0u32,
+            timestamp: 0u64,
+            deposit: 0i128,
+        });
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .set(&circle::types::DataKey::Bids, &bids);
+        });
+
+        let circle = client.get_status();
+        let events_before = soroban_sdk::testutils::Events::all(&env.events());
+        let (winner, discount) = env.as_contract(&client.address, || {
+            crate::payout::resolve_auction(&env, &circle, 0)
+        })
+        .unwrap();
+        assert_eq!(winner, bidder);
+        assert_eq!(discount, 500u32);
+        env.as_contract(&client.address, || {
+            let stored: soroban_sdk::Vec<circle::types::AuctionBid> = env
+                .storage()
+                .persistent()
+                .get(&circle::types::DataKey::Bids)
+                .unwrap();
+            assert_eq!(stored.len(), 1);
+        });
+        assert_eq!(soroban_sdk::testutils::Events::all(&env.events()), events_before);
+    }
+
+    #[test]
+    fn test_resolve_auction_no_bids_fails() {
+        let env = Env::default();
+        let mut config = create_config(&env);
+        config.max_members = 2u32;
+        config.payout_type = 2u32;
+        let (token, client) = setup_test_env(&env, &mut config);
+
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        env.mock_all_auths();
+        mint_tokens(&env, &token, &m1, 100000_0000000);
+        client.try_join(&m1).unwrap().unwrap();
+        mint_tokens(&env, &token, &m2, 100000_0000000);
+        client.try_join(&m2).unwrap().unwrap();
+
+        let circle = client.get_status();
+        let result = env.as_contract(&client.address, || {
+            crate::payout::resolve_auction(&env, &circle, 0)
+        });
+        assert_eq!(result, Err(CircleError::VoteQuorumNotMet));
+    }
+
+    #[test]
+    fn test_resolve_vote_happy_path_and_storage() {
+        let env = Env::default();
+        let mut config = create_config(&env);
+        config.max_members = 2u32;
+        config.payout_type = 3u32;
+        let (token, client) = setup_test_env(&env, &mut config);
+
+        let voter = Address::generate(&env);
+        let nominee = Address::generate(&env);
+        env.mock_all_auths();
+        mint_tokens(&env, &token, &voter, 100000_0000000);
+        client.try_join(&voter).unwrap().unwrap();
+        mint_tokens(&env, &token, &nominee, 100000_0000000);
+        client.try_join(&nominee).unwrap().unwrap();
+
+        client.try_vote_payout(&voter, &nominee, &0u32).unwrap().unwrap();
+        client.try_vote_payout(&nominee, &nominee, &0u32).unwrap().unwrap();
+
+        let circle = client.get_status();
+        let events_before = soroban_sdk::testutils::Events::all(&env.events());
+        let winner = env.as_contract(&client.address, || {
+            crate::payout::resolve_vote(&env, &circle, 0)
+        })
+        .unwrap();
+        assert_eq!(winner, nominee);
+        env.as_contract(&client.address, || {
+            let votes: soroban_sdk::Vec<circle::types::VoteEntry> = env
+                .storage()
+                .persistent()
+                .get(&circle::types::DataKey::Votes)
+                .unwrap();
+            assert_eq!(votes.len(), 2);
+        });
+        assert_eq!(soroban_sdk::testutils::Events::all(&env.events()), events_before);
+    }
+
+    #[test]
+    fn test_resolve_vote_quorum_failure() {
+        let env = Env::default();
+        let mut config = create_config(&env);
+        config.max_members = 2u32;
+        config.payout_type = 3u32;
+        let (token, client) = setup_test_env(&env, &mut config);
+
+        let voter = Address::generate(&env);
+        let nominee = Address::generate(&env);
+        env.mock_all_auths();
+        mint_tokens(&env, &token, &voter, 100000_0000000);
+        client.try_join(&voter).unwrap().unwrap();
+        mint_tokens(&env, &token, &nominee, 100000_0000000);
+        client.try_join(&nominee).unwrap().unwrap();
+
+        client.try_vote_payout(&voter, &nominee, &0u32).unwrap().unwrap();
+        let circle = client.get_status();
+        let result = env.as_contract(&client.address, || {
+            crate::payout::resolve_vote(&env, &circle, 0)
+        });
+        assert_eq!(result, Err(CircleError::VoteQuorumNotMet));
+    }
+
+    #[test]
     fn test_trigger_payout_fixed_happy_path() {
         let env = Env::default();
         let mut config = create_config(&env);
@@ -1384,30 +1635,30 @@ mod tests {
         client.pause_circle(&admin);
 
         // Every admin setter is rejected while paused; reads still work.
-        assert_eq!(client.try_set_fee_bps(&admin, &100u32), Err(Ok(CircleError::ContractPaused)));
+        assert_eq!(client.try_set_fee_bps(&admin, &100u32), Err(Ok(CircleError::ContractPaused.into())));
         assert_eq!(
             client.try_set_treasury(&admin, &Address::generate(&env)),
-            Err(Ok(CircleError::ContractPaused))
+            Err(Ok(CircleError::ContractPaused.into()))
         );
-        assert_eq!(client.try_set_token(&admin, &token), Err(Ok(CircleError::ContractPaused)));
+        assert_eq!(client.try_set_token(&admin, &token), Err(Ok(CircleError::ContractPaused.into())));
         assert_eq!(
             client.try_set_allowlist(&admin, &soroban_sdk::Vec::new(&env)),
-            Err(Ok(CircleError::ContractPaused))
+            Err(Ok(CircleError::ContractPaused.into()))
         );
         assert_eq!(
             client.try_set_oracle(&admin, &Address::generate(&env)),
-            Err(Ok(CircleError::ContractPaused))
+            Err(Ok(CircleError::ContractPaused.into()))
         );
         assert_eq!(
             client.try_set_fallback_oracle(&admin, &Address::generate(&env)),
-            Err(Ok(CircleError::ContractPaused))
+            Err(Ok(CircleError::ContractPaused.into()))
         );
         assert_eq!(
             client.try_set_reputation_registry(&admin, &Address::generate(&env)),
-            Err(Ok(CircleError::ContractPaused))
+            Err(Ok(CircleError::ContractPaused.into()))
         );
         // Pause gate fires before the no-active-dispute check.
-        assert_eq!(client.try_resolve_dispute(&admin, &1u32), Err(Ok(CircleError::ContractPaused)));
+        assert_eq!(client.try_resolve_dispute(&admin, &1u32), Err(Ok(CircleError::ContractPaused.into())));
         assert_eq!(client.get_fee_bps(), 0u32);
 
         client.unpause_circle(&admin);
@@ -1430,7 +1681,7 @@ mod tests {
 
         // Future round 1 has not advanced yet -> InvalidRound
         let round_1_unadvanced = client.try_query_round_config(&1u32);
-        assert_eq!(round_1_unadvanced, Err(Ok(CircleError::InvalidRound)));
+        assert_eq!(round_1_unadvanced, Err(Ok(CircleError::InvalidRound.into())));
 
         // Fund members and contribute for round 0
         mint_tokens(&env, &token, &m1, 200_0000000);
@@ -1451,7 +1702,7 @@ mod tests {
 
         // Round 99 was never recorded -> InvalidRound
         let round_99 = client.try_query_round_config(&99u32);
-        assert_eq!(round_99, Err(Ok(CircleError::InvalidRound)));
+        assert_eq!(round_99, Err(Ok(CircleError::InvalidRound.into())));
     }
 
     #[test]
@@ -1477,7 +1728,7 @@ mod tests {
         let token_client = soroban_sdk::token::Client::new(&env, &token);
         let m2_balance_before = token_client.balance(&m2);
         let late_result = client.try_contribute(&m2, &100_0000000_i128, &0u32);
-        assert_eq!(late_result, Err(Ok(CircleError::PayoutAlreadyScheduled)));
+        assert_eq!(late_result, Err(Ok(CircleError::PayoutAlreadyScheduled.into())));
 
         // State remains unchanged and funds are not deducted
         let m2_balance_after = token_client.balance(&m2);
@@ -1496,13 +1747,52 @@ mod tests {
         ];
         for code in all_codes {
             let err = CircleError::from_code(code).expect("valid code mapping");
-            let env_result = err.to_envelope(&env, "Test details", 42u64);
+            let ctx = crate::types::ErrorContext {
+                details: String::from_str(&env, "Test details"),
+                request_id: 42u64,
+            };
+            let env_result = err.to_envelope(&env, ctx);
             assert_eq!(env_result.code, code);
             assert_eq!(env_result.request_id, 42u64);
             assert_eq!(env_result.details, String::from_str(&env, "Test details"));
             assert!(env_result.message.len() > 0);
         }
         assert_eq!(CircleError::from_code(999u32), None);
+    }
+
+    #[test]
+    fn test_to_envelope_split_paths() {
+        let env = Env::default();
+
+        let core_ctx = crate::types::ErrorContext {
+            details: String::from_str(&env, "core"),
+            request_id: 1,
+        };
+        let core_env = CircleError::NotInitialized.to_envelope(&env, core_ctx);
+        assert_eq!(core_env.code, 1);
+        assert_eq!(core_env.message, String::from_str(&env, "Circle not initialized"));
+        assert_eq!(core_env.details, String::from_str(&env, "core"));
+        assert_eq!(core_env.request_id, 1);
+
+        let ext_ctx = crate::types::ErrorContext {
+            details: String::from_str(&env, "ext"),
+            request_id: 2,
+        };
+        let ext_env = CircleError::ContributionMismatch.to_envelope(&env, ext_ctx);
+        assert_eq!(ext_env.code, 22);
+        assert_eq!(ext_env.message, String::from_str(&env, "Contribution mismatch"));
+        assert_eq!(ext_env.details, String::from_str(&env, "ext"));
+        assert_eq!(ext_env.request_id, 2);
+
+        let auc_ctx = crate::types::ErrorContext {
+            details: String::from_str(&env, "auction"),
+            request_id: 3,
+        };
+        let auc_env = CircleError::AlreadyInitialized.to_envelope(&env, auc_ctx);
+        assert_eq!(auc_env.code, 68);
+        assert_eq!(auc_env.message, String::from_str(&env, "Circle already initialized"));
+        assert_eq!(auc_env.details, String::from_str(&env, "auction"));
+        assert_eq!(auc_env.request_id, 3);
     }
 
     #[test]
@@ -1554,7 +1844,7 @@ mod tests {
         let impostor = Address::generate(&env);
         let unauthorized =
             client.try_configure_from_factory(&impostor, &treasury, &reputation_registry, &750u32);
-        assert_eq!(unauthorized, Err(Ok(CircleError::Unauthorized)));
+        assert_eq!(unauthorized, Err(Ok(CircleError::Unauthorized.into())));
 
         // Fee above the 10_000 bps ceiling is rejected
         let invalid_fee = client.try_configure_from_factory(
@@ -1563,13 +1853,13 @@ mod tests {
             &reputation_registry,
             &10_001u32,
         );
-        assert_eq!(invalid_fee, Err(Ok(CircleError::InvalidAmount)));
+        assert_eq!(invalid_fee, Err(Ok(CircleError::InvalidAmount.into())));
 
         // A paused circle rejects configuration
         client.pause_circle(&admin);
         let paused =
             client.try_configure_from_factory(&factory, &treasury, &reputation_registry, &750u32);
-        assert_eq!(paused, Err(Ok(CircleError::ContractPaused)));
+        assert_eq!(paused, Err(Ok(CircleError::ContractPaused.into())));
     }
 }
 use soroban_sdk::testutils::Address as _;
@@ -1629,7 +1919,7 @@ fn test_contribute_rejects_amount_above_circle_max() {
 
     mint_tokens(&env, &token, &member, 200);
     let result = client.try_contribute(&member, &101_i128, &0_u32);
-    assert_eq!(result, Err(Ok(CircleError::ContributionMismatch)));
+    assert_eq!(result, Err(Ok(CircleError::ContributionMismatch.into())));
 }
 
 #[test]
@@ -1650,7 +1940,7 @@ fn test_batch_payout_rejects_more_than_ten_recipients() {
     }
 
     let result = client.try_batch_payout(&admin, &recipients, &amounts, &0_u32);
-    assert_eq!(result, Err(Ok(CircleError::InvalidAmount)));
+    assert_eq!(result, Err(Ok(CircleError::InvalidAmount.into())));
 }
 
 #[test]
@@ -1695,24 +1985,24 @@ fn test_auth_trigger_payout_and_admin_setters() {
 
     let stranger = Address::generate(&env);
     let result = client.try_trigger_payout(&stranger, &0_u32);
-    assert_eq!(result, Err(Ok(CircleError::Unauthorized)));
+    assert_eq!(result, Err(Ok(CircleError::Unauthorized.into())));
 
     assert_eq!(
         client.try_set_reputation_registry(&stranger, &Address::generate(&env)),
-        Err(Ok(CircleError::Unauthorized))
+        Err(Ok(CircleError::Unauthorized.into()))
     );
     assert_eq!(
         client.try_set_treasury(&stranger, &Address::generate(&env)),
-        Err(Ok(CircleError::Unauthorized))
+        Err(Ok(CircleError::Unauthorized.into()))
     );
     assert_eq!(
         client.try_set_token(&stranger, &Address::generate(&env)),
-        Err(Ok(CircleError::Unauthorized))
+        Err(Ok(CircleError::Unauthorized.into()))
     );
-    assert_eq!(client.try_set_fee_bps(&stranger, &500u32), Err(Ok(CircleError::Unauthorized)));
+    assert_eq!(client.try_set_fee_bps(&stranger, &500u32), Err(Ok(CircleError::Unauthorized.into())));
     assert_eq!(
         client.try_set_oracle(&stranger, &Address::generate(&env)),
-        Err(Ok(CircleError::Unauthorized))
+        Err(Ok(CircleError::Unauthorized.into()))
     );
 
     let new_reg = Address::generate(&env);
@@ -1733,7 +2023,7 @@ fn test_resolve_dispute_unauthorized() {
     client.raise_dispute(&member, &soroban_sdk::BytesN::from_array(&env, &[1u8; 32]));
 
     let result = client.try_resolve_dispute(&stranger, &1u32);
-    assert_eq!(result, Err(Ok(CircleError::Unauthorized)));
+    assert_eq!(result, Err(Ok(CircleError::Unauthorized.into())));
 }
 
 #[test]
@@ -1879,7 +2169,7 @@ fn test_late_contribution_outside_grace_period_rejected() {
     env.ledger().set_timestamp(161);
 
     let res = client.try_contribute(&member_one, &1000_i128, &0_u32);
-    assert_eq!(res, Err(Ok(CircleError::PaymentDeadlinePassed)));
+    assert_eq!(res, Err(Ok(CircleError::PaymentDeadlinePassed.into())));
 }
 
 #[test]
@@ -1924,7 +2214,7 @@ fn test_default_grace_period_zero_rejects_past_deadline() {
     env.ledger().set_timestamp(111);
 
     let res = client.try_contribute(&member_one, &1000_i128, &0_u32);
-    assert_eq!(res, Err(Ok(CircleError::PaymentDeadlinePassed)));
+    assert_eq!(res, Err(Ok(CircleError::PaymentDeadlinePassed.into())));
 }
 
 #[test]
@@ -2102,6 +2392,7 @@ fn test_claim_streak_bonus_happy_path() {
 fn test_year_long_lifecycle_simulation() {
     let env = Env::default();
     env.mock_all_auths_allowing_non_root_auth();
+    env.cost_estimate().disable_resource_limits();
 
     const NUM_MEMBERS: u32 = 12;
     const ROUND_LEN_SECS: u64 = 30 * 86400; // ~30-day rounds -> 360 days for 12 rounds

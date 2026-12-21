@@ -71,6 +71,17 @@ pub fn increment_defaults(env: &Env, member: &Address) {
     ttl::extend_persistent(env, &key);
 }
 
+/// Returns the current ledger timestamp from the Soroban environment.
+///
+/// Centralizes `env.ledger().timestamp()` behind a single audit point.
+/// Stellar ledger timestamps are monotonic and determined by validator
+/// consensus per close window (~5s); small drift within validator consensus
+/// bounds is expected and tolerated since activity records are informational.
+#[inline]
+pub fn get_ledger_timestamp(env: &Env) -> u64 {
+    env.ledger().timestamp()
+}
+
 /// Add an activity record
 pub fn add_activity(env: &Env, member: &Address, activity_type: u32, impact: u32) {
     let key = DataKey::MemberLog(member.clone());
@@ -83,12 +94,28 @@ pub fn add_activity(env: &Env, member: &Address, activity_type: u32, impact: u32
         user: member.clone(),
         activity_type,
         score_impact: impact,
-        timestamp: env.ledger().timestamp(),
+        timestamp: get_ledger_timestamp(env),
     });
     env.storage().persistent().set(&key, &activities);
     ttl::extend_persistent(env, &key);
 }
 
+/// Returns the last recorded round number for `member` in `circle_id`.
+///
+/// Defaults to `0` if no round has been recorded for the `(member, circle_id)` pair.
+///
+/// # Authorization
+/// Internal storage helper; callers are responsible for authorization checks.
+///
+/// # Arguments
+/// * `member` — member address whose round cursor is queried.
+/// * `circle_id` — circle contract address scoping the round number.
+///
+/// # Storage
+/// Reads persistent key `DataKey::LastRound(member, circle_id)` and extends its TTL.
+///
+/// # Events
+/// None.
 pub fn get_last_round(env: &Env, member: &Address, circle_id: &Address) -> u32 {
     let key = DataKey::LastRound(member.clone(), circle_id.clone());
     let round = env.storage().persistent().get(&key).unwrap_or(0u32);
@@ -96,8 +123,40 @@ pub fn get_last_round(env: &Env, member: &Address, circle_id: &Address) -> u32 {
     round
 }
 
+/// Sets the last recorded round number for `member` in `circle_id`.
+///
+/// # Authorization
+/// Internal storage helper; callers are responsible for authorization checks.
+///
+/// # Arguments
+/// * `member` — member address whose round cursor is updated.
+/// * `circle_id` — circle contract address scoping the round number.
+/// * `round` — round number (`u32`) to store.
+///
+/// # Storage
+/// Writes persistent key `DataKey::LastRound(member, circle_id)` and extends its TTL.
+///
+/// # Events
+/// None.
 pub fn set_last_round(env: &Env, member: &Address, circle_id: &Address, round: u32) {
     let key = DataKey::LastRound(member.clone(), circle_id.clone());
     env.storage().persistent().set(&key, &round);
     ttl::extend_persistent(env, &key);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::Env;
+
+    #[test]
+    fn test_last_round_storage() {
+        let env = Env::default();
+        let member = Address::generate(&env);
+        let circle_id = Address::generate(&env);
+        assert_eq!(get_last_round(&env, &member, &circle_id), 0);
+        set_last_round(&env, &member, &circle_id, 5);
+        assert_eq!(get_last_round(&env, &member, &circle_id), 5);
+    }
 }

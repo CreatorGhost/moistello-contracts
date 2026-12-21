@@ -127,3 +127,32 @@
 **Mitigation**: Risk accepted with explicit advisory ignore in `deny.toml`. The affected `crypto-bigint` code paths are exercised only during key derivation and signature operations performed by the Stellar SDK host environment, not inside the contract WASM boundary. Contract code does not directly handle raw cryptographic secrets. This issue will be re-evaluated when soroban-sdk ships a release that bumps the `elliptic-curve` dependency tree.
 
 **Reference**: https://rustsec.org/advisories/RUSTSEC-2026-0387
+## RUSTSEC-2026-0576 - Heapless IndexMap::truncate Inconsistent State and Memory Corruption
+
+**Package**: heapless (transitive dependency)
+
+**Severity**: Unsound
+
+**Description**: `IndexMap::truncate` did not rebuild its index structure after removing entries. This left the map in an inconsistent state where the index referenced slots that no longer held valid data, allowing subsequent operations to corrupt memory.
+
+**Status**: Transitive dependency of soroban-sdk@26.0.0 (heapless@0.8.0). Cannot be directly upgraded without soroban-sdk releasing a patched version.
+
+**Mitigation**: Risk accepted with explicit advisory ignore in deny.toml. Monitor soroban-sdk releases for a heapless upgrade that includes the fix.
+
+**Reference**: https://rustsec.org/advisories/RUSTSEC-2026-0576
+
+---
+
+## RUSTSEC-2026-0486 - Rustix xattr Functions Mark Unwritten Bytes as Initialized
+
+**Package**: rustix (transitive dependency)
+
+**Severity**: Unsound
+
+**Description**: The extended-attribute functions in `rustix::fs` (`getxattr`, `lgetxattr`, `fgetxattr`, `listxattr`, `llistxattr`, `flistxattr`) write into a `Buffer` and mark as many bytes initialized as the syscall reported. When given a zero-length buffer, the OS treats the call as a size query and writes nothing, but rustix still advanced the vector's length past its capacity over memory that was never written — undefined behaviour reachable from safe code. Fixed in rustix 1.1.6.
+
+**Status**: Transitive dependency pulled in via the build toolchain (tempfile → rustix). Cannot be directly upgraded without soroban-sdk or its toolchain dependencies releasing a compatible update.
+
+**Mitigation**: Risk accepted with explicit advisory ignore in deny.toml. Monitor soroban-sdk releases for a rustix ≥ 1.1.6 bump.
+
+**Reference**: https://rustsec.org/advisories/RUSTSEC-2026-0486

@@ -79,7 +79,7 @@ pub fn stake(
         .ok_or(StakingError::Overflow)?;
 
     // Calculate unlock time and ledger bounds
-    let current_time = env.ledger().timestamp();
+    let current_time = get_ledger_timestamp(env);
     let current_ledger = env.ledger().sequence();
     let period_seconds = period.as_seconds();
     let period_ledgers = (period_seconds / 5) as u32;
@@ -163,7 +163,7 @@ pub fn unstake(env: &Env, user: &Address) -> Result<(), StakingError> {
 
     // #433: Enforce lock period — use >= (inclusive) so that staking for
     // exactly N months unlocks at the exact boundary timestamp.
-    let current_time = env.ledger().timestamp();
+    let current_time = get_ledger_timestamp(env);
     if !is_period_elapsed(current_time, stake_position.unlock_time) {
         return Err(StakingError::StakeNotUnlocked);
     }
@@ -248,7 +248,7 @@ pub fn claim(env: &Env, user: &Address) -> Result<(), StakingError> {
         .ok_or(StakingError::NoUnbondingPosition)?;
 
     // #433: Use unified boundary helper — same inclusive semantics as unstake.
-    let current_time = env.ledger().timestamp();
+    let current_time = get_ledger_timestamp(env);
     if !is_period_elapsed(current_time, unbonding_position.claimable_time) {
         return Err(StakingError::UnbondingNotComplete);
     }
@@ -482,6 +482,18 @@ pub fn update_admin(
     Ok(())
 }
 
+/// Returns the current ledger timestamp from the Soroban environment.
+///
+/// Centralizes all `env.ledger().timestamp()` reads behind a single audit
+/// point. Stellar ledger timestamps are monotonic and determined by validator
+/// consensus per close window (~5s); small drift within validator consensus
+/// bounds is expected and tolerated because staking lockups, unbonding windows,
+/// and slash notice periods operate on day/month timescales.
+#[inline]
+pub(crate) fn get_ledger_timestamp(env: &Env) -> u64 {
+    env.ledger().timestamp()
+}
+
 /// #433 — Unified period-boundary check.
 ///
 /// Returns `true` when `now >= deadline` (inclusive). This single helper is
@@ -627,7 +639,7 @@ pub fn top_up(env: &Env, user: &Address, amount: i128) -> Result<(), StakingErro
         .get(&DataKey::Stake(user.clone()))
         .ok_or(StakingError::NoActiveStake)?;
 
-    let current_time = env.ledger().timestamp();
+    let current_time = get_ledger_timestamp(env);
     // Staker is eligible to top-up up to and including the unlock time boundary
     if current_time > stake_position.unlock_time {
         return Err(StakingError::StakeNotUnlocked);
@@ -712,7 +724,7 @@ pub fn get_time_weighted_amount(env: &Env, user: &Address) -> i128 {
 
     match stake_position {
         Some(pos) => {
-            let current_time = env.ledger().timestamp();
+            let current_time = get_ledger_timestamp(env);
             let total_span = pos.unlock_time.saturating_sub(pos.start_time);
             if total_span == 0 || current_time <= pos.start_time {
                 pos.amount
@@ -822,7 +834,7 @@ pub fn create_slash_notice(
     }
 
     let notice_period = get_slash_notice_period(env);
-    let now = env.ledger().timestamp();
+    let now = get_ledger_timestamp(env);
     let notice_until = now
         .checked_add(notice_period)
         .ok_or(StakingError::Overflow)?;
@@ -874,7 +886,7 @@ pub fn cancel_slash(env: &Env, admin: &Address, user: &Address) -> Result<(), St
         .get(&DataKey::SlashNotice(user.clone()))
         .ok_or(StakingError::NoActiveSlashNotice)?;
 
-    let now = env.ledger().timestamp();
+    let now = get_ledger_timestamp(env);
     if now >= notice.1 {
         return Err(StakingError::SlashNoticeExpired);
     }
@@ -925,7 +937,7 @@ pub fn execute_slash(env: &Env, admin: &Address, user: &Address) -> Result<(), S
         .get(&DataKey::SlashNotice(user.clone()))
         .ok_or(StakingError::NoActiveSlashNotice)?;
 
-    let now = env.ledger().timestamp();
+    let now = get_ledger_timestamp(env);
     if now < notice.1 {
         return Err(StakingError::SlashNoticePeriodActive);
     }
@@ -978,4 +990,24 @@ pub fn execute_slash(env: &Env, admin: &Address, user: &Address) -> Result<(), S
     .publish(env);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::Env;
+
+    #[test]
+    fn test_pause_uninitialized_returns_error() {
+        let env = Env::default();
+        let admin = Address::generate(&env);
+        let res = pause(&env, &admin);
+        assert_eq!(res, Err(StakingError::NotInitialized));
+    }
+
+    #[test]
+    fn test_get_total_staked_empty() {
+        let env = Env::default();
+        assert_eq!(get_total_staked(&env), 0);
+    }
 }

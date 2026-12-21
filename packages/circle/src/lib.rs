@@ -1,12 +1,10 @@
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), deny(dead_code))]
 // Deny unused imports at the crate level so stale imports (e.g. a previously
 // re-exported `load_round_details` from payout.rs) are caught at compile time
 // rather than silently emitting warnings that can be overlooked.
 #![deny(unused_imports)]
 
-#[cfg(test)]
-#[path = "../../../circle.rs"]
-pub mod circle_rs;
 mod contract;
 mod oracle;
 mod payout;
@@ -25,6 +23,7 @@ use types::{
 pub use types::CircleError as ExportedCircleError;
 
 type AddressList = SorobanVec<Address>;
+type AmountList = SorobanVec<i128>;
 type MemberList = SorobanVec<Member>;
 type ContributionList = SorobanVec<Contribution>;
 type ReferralList = SorobanVec<Referral>;
@@ -212,7 +211,7 @@ impl Circle {
         caller: Address,
         round: u32,
         limit: u32,
-    ) -> ContractResult<u32> {
+    ) -> Result<u32, CircleError> {
         contract::refund_losing_bids(&env, &caller, round, limit)
     }
 
@@ -239,12 +238,12 @@ impl Circle {
     }
 
     /// Returns the current Dutch auction price in basis points and whether it is active.
-    pub fn dutch_auction_price(env: Env, round: u32) -> ContractResult<(u32, bool)> {
+    pub fn dutch_auction_price(env: Env, round: u32) -> Result<(u32, bool), CircleError> {
         contract::dutch_auction_price(&env, round)
     }
 
     /// Places a Dutch auction bid for `round` and returns the settled price in basis points.
-    pub fn dutch_auction_bid(env: Env, bidder: Address, round: u32) -> ContractResult<u32> {
+    pub fn dutch_auction_bid(env: Env, bidder: Address, round: u32) -> Result<u32, CircleError> {
         contract::dutch_auction_bid(&env, &bidder, round)
     }
 
@@ -278,7 +277,7 @@ impl Circle {
         env: Env,
         caller: Address,
         recipients: AddressList,
-        amounts: SorobanVec<i128>,
+        amounts: AmountList,
         round: u32,
     ) -> ContractResult {
         contract::batch_payout(&env, &caller, &recipients, &amounts, round)
@@ -346,10 +345,19 @@ impl Circle {
     pub fn claim_streak_bonus(env: Env, member: Address) -> ContractResult {
         contract::claim_streak_bonus(&env, &member)
     }
-
     /// #478 — Organizer/admin treasury withdrawal, capped per transaction and per UTC day.
     pub fn withdraw_treasury(env: Env, caller: Address, amount: i128) -> ContractResult {
         contract::withdraw_treasury(&env, &caller, amount)
+    }
+
+    /// #357 — update mutable circle metadata (name, slug).
+    pub fn update_metadata(
+        env: Env,
+        caller: Address,
+        field: soroban_sdk::String,
+        value: soroban_sdk::String,
+    ) -> ContractResult {
+        contract::update_metadata(&env, &caller, field, value)
     }
 
     // =========================================================================
@@ -416,7 +424,7 @@ impl Circle {
     }
 
     /// #469 — Top contributors by total received, newest-round weighted.
-    pub fn query_top_contributors(env: Env, n: u32) -> ContractResult<TopContributorsList> {
+    pub fn query_top_contributors(env: Env, n: u32) -> Result<TopContributorsList, CircleError> {
         contract::query_top_contributors(&env, n)
     }
 
@@ -436,7 +444,7 @@ impl Circle {
     }
 
     /// Returns the stored configuration hash for `round`.
-    pub fn query_round_config(env: Env, round: u32) -> ContractResult<BytesN<32>> {
+    pub fn query_round_config(env: Env, round: u32) -> Result<BytesN<32>, CircleError> {
         contract::query_round_config(&env, round)
     }
 
@@ -488,5 +496,10 @@ impl Circle {
     /// Returns the configured fee in basis points.
     pub fn get_fee_bps(env: Env) -> u32 {
         contract::get_fee_bps(&env)
+    }
+
+    /// #357 — Returns the circle description metadata, if set.
+    pub fn get_description(env: Env) -> Option<soroban_sdk::String> {
+        contract::get_description(&env)
     }
 }

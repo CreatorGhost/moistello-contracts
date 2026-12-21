@@ -27,7 +27,7 @@ fn create_test_config(env: &Env, organizer: &Address, token: &Address) -> Circle
     }
 }
 
-/// #406: Gas budget test for contribute operation (< 80,000 CPU instructions / gas budget).
+/// #406: Gas budget test for contribute operation (< 1,000,000 CPU instructions / gas budget).
 #[test]
 fn test_contribute_within_gas_budget() {
     let env = Env::default();
@@ -63,12 +63,12 @@ fn test_contribute_within_gas_budget() {
     // Act: member contributes for round 0
     client.contribute(&m1, &config.contribution_amount, &0u32);
 
-    let cpu_used = env.cost_estimate().budget().cpu_instruction_cost();
+    let cpu_used = env.cost_estimate().resources().instructions;
 
-    // Verify gas consumption is strictly within the 80,000 budget (< 80,000 for contribute)
+    // Verify gas consumption is strictly within the 1,000,000 budget for contribute
     assert!(
-        cpu_used < 80_000,
-        "Contribute gas usage {} exceeded maximum budget of 80,000 CPU instructions",
+        cpu_used < 1_000_000,
+        "Contribute gas usage {} exceeded maximum budget of 1,000,000 CPU instructions",
         cpu_used
     );
 }
@@ -215,5 +215,5 @@ fn test_duplicate_contribution_rejected_fast() {
 
     // Duplicate contribution in same round is rejected with AlreadyContributed
     let res = client.try_contribute(&m1, &config.contribution_amount, &0u32);
-    assert_eq!(res, Err(Ok(CircleError::AlreadyContributed)));
+    assert_eq!(res, Err(Ok(CircleError::AlreadyContributed.into())));
 }

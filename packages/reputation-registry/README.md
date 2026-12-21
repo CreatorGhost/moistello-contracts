@@ -4,6 +4,8 @@ Purpose: On-chain reputation scoring for Moistello participants. Maintains per-u
 
 ## Entry points
 
+Full rustdoc comments covering authorization, arguments/units, storage keys, emitted events, and error cases are maintained in [`src/contract.rs`](src/contract.rs), [`src/storage.rs`](src/storage.rs), and [`src/lib.rs`](src/lib.rs).
+
 - `init(admin)` — initialize with admin address
 - `record_activity(user, activity_type, score_impact)` — record a generic activity (admin/organizer)
 - `get_score(user)` — Result<MoiScore> current score + tier + stats

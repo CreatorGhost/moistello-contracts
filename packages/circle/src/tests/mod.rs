@@ -18,6 +18,13 @@ mod test_gas_budget;
 #[cfg(test)]
 mod test_arithmetic_review;
 
+// ── Issues #624 #625 #626 #628 — query and helper coverage
+#[cfg(test)]
+mod test_query_helpers;
+
+#[cfg(test)]
+mod test_circle_pr501;
+
 #[cfg(test)]
 mod tests {
     use soroban_sdk::{Address, Env};

@@ -223,6 +223,8 @@ pub enum DataKey {
     MemberContributed(Address, u32),
     /// #406: O(1) member status lookup avoiding full Vec<Member> deserialization.
     MemberStatus(Address),
+    /// #357: Mutable circle description metadata.
+    Description,
 }
 pub use common::types::ErrorEnvelope;
 #[contracterror]
@@ -294,16 +296,48 @@ pub enum CircleError {
     /// they are trying to contribute to, so they may not re-enter it.
     AlreadyStruck = 67,
     AlreadyInitialized = 68,
+    // #350: explicit over/underpayment errors
+    Overpayment = 69,
+    Underpayment = 70,
+    // #348: transfer failure
+    TransferFailed = 71,
+    // #357: immutable fields cannot be updated
+    MetadataImmutable = 72,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ErrorContext {
+    pub details: String,
+    pub request_id: u64,
 }
 
 impl CircleError {
-    pub fn to_envelope(
-        &self,
-        env: &soroban_sdk::Env,
-        details: &str,
-        request_id: u64,
-    ) -> ErrorEnvelope {
-        let (code, msg) = match self {
+    /// Converts this error into a caller-facing `ErrorEnvelope` using the
+    /// variant's numeric code and message.
+    pub fn to_envelope(&self, env: &soroban_sdk::Env, ctx: ErrorContext) -> ErrorEnvelope {
+        let (code, msg) = self.code_and_message();
+        ErrorEnvelope {
+            code,
+            message: String::from_str(env, msg),
+            details: ctx.details,
+            request_id: ctx.request_id,
+        }
+    }
+
+    fn code_and_message(&self) -> (u32, &'static str) {
+        if let Some(res) = self.core_code_and_message() {
+            return res;
+        }
+        if let Some(res) = self.extended_code_and_message() {
+            return res;
+        }
+        self.auction_and_round_code_and_message()
+            .unwrap_or((0, "Unknown error"))
+    }
+
+    fn core_code_and_message(&self) -> Option<(u32, &'static str)> {
+        let res = match self {
             CircleError::NotInitialized => (1, "Circle not initialized"),
             CircleError::NotActive => (2, "Circle not active"),
             CircleError::CircleFull => (3, "Circle is full"),
@@ -325,6 +359,13 @@ impl CircleError {
             CircleError::PayoutAlreadyExecuted => (19, "Payout already executed"),
             CircleError::InvalidPayoutType => (20, "Invalid payout type"),
             CircleError::InvalidRound => (21, "Invalid round"),
+            _ => return None,
+        };
+        Some(res)
+    }
+
+    fn extended_code_and_message(&self) -> Option<(u32, &'static str)> {
+        let res = match self {
             CircleError::ContributionMismatch => (22, "Contribution mismatch"),
             CircleError::CircleNotFull => (23, "Circle not full"),
             CircleError::NotEnoughVotes => (24, "Not enough votes"),
@@ -346,6 +387,13 @@ impl CircleError {
             CircleError::WithdrawalCapExceeded => (40, "Withdrawal cap exceeded"),
             CircleError::DailyWithdrawalLimitExceeded => (41, "Daily withdrawal limit exceeded"),
             CircleError::CircleDurationTooShort => (42, "Circle duration too short"),
+            _ => return None,
+        };
+        Some(res)
+    }
+
+    fn auction_and_round_code_and_message(&self) -> Option<(u32, &'static str)> {
+        let res = match self {
             CircleError::PayoutAlreadyScheduled => (59, "Payout already scheduled"),
             CircleError::DutchAuctionNotConfigured => (60, "Dutch auction not configured"),
             CircleError::DutchAuctionExpired => (61, "Dutch auction expired"),
@@ -356,10 +404,17 @@ impl CircleError {
             CircleError::ReentrantCall => (66, "Reentrant call rejected"),
             CircleError::AlreadyStruck => (67, "Member already struck"),
             CircleError::AlreadyInitialized => (68, "Circle already initialized"),
+            CircleError::Overpayment => (69, "Amount exceeds expected contribution"),
+            CircleError::Underpayment => (70, "Amount is less than expected contribution"),
+            CircleError::TransferFailed => (71, "Token transfer failed"),
+            CircleError::MetadataImmutable => (72, "Field cannot be updated after circle creation"),
+            _ => return None,
         };
-        ErrorEnvelope::new(env, code, msg, details, request_id)
+        Some(res)
     }
 
+    /// Maps a numeric error code back to its variant. Returns `None` for an
+    /// unknown code.
     pub fn from_code(code: u32) -> Option<Self> {
         match code {
             1 => Some(CircleError::NotInitialized),
@@ -414,6 +469,10 @@ impl CircleError {
             66 => Some(CircleError::ReentrantCall),
             67 => Some(CircleError::AlreadyStruck),
             68 => Some(CircleError::AlreadyInitialized),
+            69 => Some(CircleError::Overpayment),
+            70 => Some(CircleError::Underpayment),
+            71 => Some(CircleError::TransferFailed),
+            72 => Some(CircleError::MetadataImmutable),
             _ => None,
         }
     }
@@ -537,6 +596,33 @@ pub struct FactoryConfigured {
     pub reputation_registry: Address,
     pub fee_bps: u32,
 }
+/// #348: emitted when a token transfer in trigger_payout fails so listeners
+/// can detect the inconsistent state and initiate recovery.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PayoutFailed {
+    pub recipient: Address,
+    pub round: u32,
+    pub amount: i128,
+    pub reason_code: u32,
+}
+/// #351: emitted when a circle completes and all active members receive a
+/// reputation graduation boost via the reputation registry.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct CircleGraduated {
+    pub circle_id: Address,
+    pub member_count: u32,
+    pub total_payouts: i128,
+    pub boost_applied: bool,
+}
+/// #357: emitted when the organizer successfully updates mutable circle metadata.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct MetadataUpdated {
+    pub updater: Address,
+    pub field: soroban_sdk::String,
+}
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct LatePenaltyApplied {
@@ -616,4 +702,24 @@ pub struct TreasuryWithdrawn {
     pub caller: Address,
     pub amount: i128,
     pub daily_total: i128,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_circle_error_mappings() {
+        assert_eq!(CircleError::NotInitialized as u32, 1);
+        assert_eq!(CircleError::NotActive as u32, 2);
+        assert_eq!(CircleError::CircleFull as u32, 3);
+        assert_eq!(CircleError::AlreadyMember as u32, 4);
+    }
+
+    #[test]
+    fn test_circle_status_variants() {
+        let active = CircleStatus::Active;
+        let pending = CircleStatus::Pending;
+        assert_ne!(active, pending);
+    }
 }

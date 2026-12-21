@@ -778,6 +778,52 @@ fn test_query_stakers_page_pagination_and_bounds() {
     assert_eq!(page_max.next_cursor, 2);
 }
 
+// ── Issues #630 #631 #632 — top-up refusals, unlock boundary, page limit ──────
+
+#[test]
+fn test_top_up_rejects_bad_amount_missing_stake_and_late_calls() {
+    let (env, admin, user, token) = setup_test_env();
+    let client = deploy_staking_contract(&env, &admin, &token);
+
+    assert_eq!(client.try_top_up(&user, &1_0000000), Err(Ok(StakingError::NoActiveStake)));
+
+    client.stake(&user, &100_0000000, &1);
+    assert_eq!(client.try_top_up(&user, &0), Err(Ok(StakingError::InvalidAmount)));
+
+    let unlock_time = client.get_stake(&user).unwrap().unlock_time;
+    env.ledger().set_timestamp(unlock_time + 1);
+    assert_eq!(client.try_top_up(&user, &1_0000000), Err(Ok(StakingError::StakeNotUnlocked)));
+    assert_eq!(client.get_stake_amount(&user), 100_0000000);
+}
+
+#[test]
+fn test_stake_unlocks_exactly_at_unlock_time() {
+    let (env, admin, user, token) = setup_test_env();
+    let client = deploy_staking_contract(&env, &admin, &token);
+    client.stake(&user, &100_0000000, &1);
+    let unlock_time = client.get_stake(&user).unwrap().unlock_time;
+
+    env.ledger().set_timestamp(unlock_time - 1);
+    assert_eq!(client.try_unstake(&user), Err(Ok(StakingError::StakeNotUnlocked)));
+    assert_eq!(client.get_stake_amount(&user), 100_0000000);
+
+    env.ledger().set_timestamp(unlock_time);
+    client.unstake(&user);
+    assert_eq!(client.get_stake_amount(&user), 0);
+}
+
+#[test]
+fn test_query_stakers_page_zero_limit_returns_nothing() {
+    let (env, admin, user, token) = setup_test_env();
+    let client = deploy_staking_contract(&env, &admin, &token);
+    client.stake(&user, &100_0000000, &1);
+
+    let page = client.query_stakers_page(&0u32, &0u32);
+    assert_eq!(page.entries.len(), 0);
+    assert_eq!(page.next_cursor, 0);
+    assert_eq!(page.total, 1);
+}
+
 // ── Tests for get_stake_amount ────────────────────────────────────────────────
 
 /// Happy path: staking sets the correct amount readable via get_stake_amount.
@@ -1124,4 +1170,89 @@ mod reentrancy_tests {
         let stake = staking_client.get_stake(&user).unwrap();
         assert_eq!(stake.amount, 150_0000000);
     }
+}
+
+#[test]
+fn test_timestamp_boundary_equal_unlock_and_claimable() {
+    let (env, admin, user, token) = setup_test_env();
+    let staking_client = deploy_staking_contract(&env, &admin, &token);
+
+    env.ledger().set_timestamp(1_000_000);
+    let amount = 100_0000000;
+    staking_client.stake(&user, &amount, &1);
+
+    let stake = staking_client.get_stake(&user).unwrap();
+    assert_eq!(stake.start_time, 1_000_000);
+    // Equal to start_time returns full amount without division underflow.
+    assert_eq!(staking_client.get_time_weighted_amount(&user), amount);
+
+    // 1 second before unlock_time is still locked.
+    env.ledger().set_timestamp(stake.unlock_time - 1);
+    assert_eq!(
+        staking_client.try_unstake(&user),
+        Err(Ok(StakingError::StakeNotUnlocked))
+    );
+
+    // Exact equal timestamp at unlock_time succeeds.
+    env.ledger().set_timestamp(stake.unlock_time);
+    assert!(staking_client.try_unstake(&user).is_ok());
+
+    let unbonding = staking_client.get_unbonding(&user).unwrap();
+    // 1 second before claimable_time cannot claim.
+    env.ledger().set_timestamp(unbonding.claimable_time - 1);
+    assert_eq!(
+        staking_client.try_claim(&user),
+        Err(Ok(StakingError::UnbondingNotComplete))
+    );
+
+    // Exact equal timestamp at claimable_time succeeds.
+    env.ledger().set_timestamp(unbonding.claimable_time);
+    assert!(staking_client.try_claim(&user).is_ok());
+}
+
+#[test]
+fn test_timestamp_large_jump_handles_time_weight_and_claim() {
+    let (env, admin, user, token) = setup_test_env();
+    let staking_client = deploy_staking_contract(&env, &admin, &token);
+
+    env.ledger().set_timestamp(1_000);
+    let amount = 100_0000000;
+    staking_client.stake(&user, &amount, &1);
+
+    // Jump far forward in time (~3,000 years) — elapsed must cap cleanly without overflow.
+    env.ledger().set_timestamp(100_000_000_000);
+    assert_eq!(staking_client.get_time_weighted_amount(&user), amount);
+    assert!(staking_client.try_unstake(&user).is_ok());
+
+    // Jump far forward past unbonding period and verify claim succeeds.
+    env.ledger().set_timestamp(200_000_000_000);
+    assert!(staking_client.try_claim(&user).is_ok());
+    assert!(staking_client.get_unbonding(&user).is_none());
+}
+
+// ── #629: stake position query ───────────────────────────────────────────
+
+#[test]
+fn test_get_stake_reports_only_the_stakers_position() {
+    let (env, admin, user, token) = setup_test_env();
+    let staking_client = deploy_staking_contract(&env, &admin, &token);
+    let stranger = Address::generate(&env);
+
+    assert!(staking_client.get_stake(&user).is_none());
+
+    staking_client.stake(&user, &100_0000000, &1);
+
+    let stake = staking_client.get_stake(&user).unwrap();
+    assert_eq!(stake.amount, 100_0000000);
+    assert_eq!(stake.period, StakingPeriod::OneMonth);
+    assert!(staking_client.get_stake(&stranger).is_none());
+}
+
+#[test]
+fn test_get_stake_stays_empty_after_rejected_stake() {
+    let (env, admin, user, token) = setup_test_env();
+    let staking_client = deploy_staking_contract(&env, &admin, &token);
+
+    assert!(staking_client.try_stake(&user, &0, &1).is_err());
+    assert!(staking_client.get_stake(&user).is_none());
 }

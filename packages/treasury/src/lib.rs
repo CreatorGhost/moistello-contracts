@@ -103,9 +103,11 @@ use soroban_sdk::{contract, contractimpl, Address, Env};
 pub struct Treasury;
 #[contractimpl]
 impl Treasury {
+    /// Sets the admin and fee token. Callable once; `admin` must authorize. Returns `AlreadyInitialized` on a second call.
     pub fn init(env: Env, admin: Address, token: Address) -> Result<(), types::TreasuryError> {
         contract::init(&env, &admin, &token)
     }
+    /// Records a fee from a circle. `from` must equal `circle_id` and must authorize the call. Rejected while paused (`ContractPaused`) and for non-positive amounts (`InvalidAmount`).
     pub fn deposit_fee(
         env: Env,
         from: Address,
@@ -114,6 +116,7 @@ impl Treasury {
     ) -> Result<(), types::TreasuryError> {
         contract::deposit(&env, &from, amount, &circle_id)
     }
+    /// Admin-only. Transfers `amount` to `to`. Requires admin auth. Returns `InsufficientBalance` when the balance is too low and `InvalidAmount` for non-positive amounts.
     pub fn withdraw(
         env: Env,
         admin: Address,
@@ -122,12 +125,15 @@ impl Treasury {
     ) -> Result<(), types::TreasuryError> {
         contract::withdraw(&env, &admin, &to, amount)
     }
+    /// Returns the tracked fee balance. Read-only.
     pub fn get_balance(env: Env) -> i128 {
         contract::get_balance(&env)
     }
+    /// Returns the recorded deposit history. Read-only.
     pub fn get_deposits(env: Env) -> soroban_sdk::Vec<types::Deposit> {
         contract::get_deposits(&env)
     }
+    /// Admin-only. Moves `amount` of `token` to `to`, and only while the contract is paused (`ContractNotPaused` otherwise). Guarded by the shared reentrancy lock.
     pub fn rescue_tokens(
         env: Env,
         admin: Address,
@@ -137,9 +143,11 @@ impl Treasury {
     ) -> Result<(), types::TreasuryError> {
         contract::rescue_tokens(&env, &admin, &to, &token, amount)
     }
+    /// Pauses deposits and withdrawals. Callable by the admin or the contract itself; anyone else gets `Unauthorized`.
     pub fn pause(env: Env, admin: Address) -> Result<(), types::TreasuryError> {
         contract::pause(&env, &admin)
     }
+    /// Resumes deposits and withdrawals. Same authorization as `pause`.
     pub fn unpause(env: Env, admin: Address) -> Result<(), types::TreasuryError> {
         contract::unpause(&env, &admin)
     }

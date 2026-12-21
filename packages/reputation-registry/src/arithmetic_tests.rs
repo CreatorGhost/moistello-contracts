@@ -178,3 +178,33 @@ fn inactivity_decay_with_enormous_days_clears_the_score_instead_of_wrapping() {
         assert_eq!(scoring::apply_inactivity_decay(&env, &member, u64::MAX), 0);
     });
 }
+
+// ── #635 / #636: direct coverage of set_score and get_streak ─────────────
+
+#[test]
+fn set_score_overwrites_only_the_target_member() {
+    let (env, id, member, other) = setup();
+    env.as_contract(&id, || {
+        assert_eq!(storage::get_score(&env, &member), 0);
+
+        storage::set_score(&env, &member, 500);
+        storage::set_score(&env, &member, 120);
+
+        assert_eq!(storage::get_score(&env, &member), 120);
+        assert_eq!(storage::get_score(&env, &other), 0);
+    });
+}
+
+#[test]
+fn get_streak_is_zero_when_unset_and_scoped_per_circle() {
+    let (env, id, member, circle) = setup();
+    let other_circle = Address::generate(&env);
+    env.as_contract(&id, || {
+        assert_eq!(storage::get_streak(&env, &member, &circle), 0);
+
+        storage::increment_streak(&env, &member, &circle);
+
+        assert_eq!(storage::get_streak(&env, &member, &circle), 1);
+        assert_eq!(storage::get_streak(&env, &member, &other_circle), 0);
+    });
+}

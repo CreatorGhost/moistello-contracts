@@ -122,6 +122,11 @@ use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, Vec};
 pub struct Governance;
 #[contractimpl]
 impl Governance {
+    /// Initializes the governance contract with an admin address and protocol parameters.
+    ///
+    /// Requires `admin` authorization. Writes `Admin` and `Config` to instance storage.
+    /// Fails with `GovernanceError::AlreadyInitialized` if already initialized or
+    /// `GovernanceError::InvalidConfig` if parameters are out of bounds.
     pub fn init(
         env: Env,
         admin: Address,
@@ -129,6 +134,13 @@ impl Governance {
     ) -> Result<(), types::GovernanceError> {
         contract::init(&env, &admin, &config)
     }
+
+    /// Creates a new governance proposal with a refundable token deposit (in stroops).
+    ///
+    /// Requires `proposer` authorization and an unpaused contract. Transfers `deposit_amount`
+    /// from `proposer`, stores the proposal and deposit in persistent storage, emits a creation
+    /// event, and returns the new proposal ID. Fails if paused, deposit is below minimum, or
+    /// the action is invalid.
     pub fn create_proposal(
         env: Env,
         proposer: Address,
@@ -138,6 +150,12 @@ impl Governance {
     ) -> Result<u64, types::GovernanceError> {
         contract::create_proposal(&env, &proposer, deposit_amount, action, description)
     }
+
+    /// Casts a vote (`Yes`, `No`, or `Abstain`) on an active proposal.
+    ///
+    /// Requires `voter` authorization and an unpaused contract. Records the vote in persistent
+    /// storage and updates tallies. Fails if the proposal is missing, not active, voting ended,
+    /// the voter has no voting power, or already voted.
     pub fn cast_vote(
         env: Env,
         voter: Address,
@@ -146,12 +164,29 @@ impl Governance {
     ) -> Result<(), types::GovernanceError> {
         contract::cast_vote(&env, &voter, proposal_id, vote)
     }
+
+    /// Finalizes a proposal after its voting window ends, transitioning it to Passed or Rejected.
+    ///
+    /// Permissionless once voting closes. Updates proposal status in persistent storage and emits
+    /// a finalization event. Fails if the proposal is missing, still open for voting, or already finalized.
     pub fn finalize_proposal(env: Env, proposal_id: u64) -> Result<(), types::GovernanceError> {
         contract::finalize_proposal(&env, proposal_id)
     }
+
+    /// Executes a passed proposal after its timelock delay has elapsed.
+    ///
+    /// Permissionless once executable; requires an unpaused contract. Applies the proposal action,
+    /// marks the proposal executed in persistent storage, and emits an execution event.
+    /// Fails if not passed, timelock not elapsed, expired, or paused.
     pub fn execute_proposal(env: Env, proposal_id: u64) -> Result<(), types::GovernanceError> {
         contract::execute_proposal(&env, proposal_id)
     }
+
+    /// Cancels an active or queued proposal and handles deposit settlement.
+    ///
+    /// Requires `caller` to be the proposer or contract admin with authorization.
+    /// Updates proposal status in persistent storage and emits a cancellation event.
+    /// Fails with `GovernanceError::Unauthorized` or invalid state errors.
     pub fn cancel_proposal(
         env: Env,
         caller: Address,
@@ -159,9 +194,19 @@ impl Governance {
     ) -> Result<(), types::GovernanceError> {
         contract::cancel_proposal(&env, &caller, proposal_id)
     }
+
+    /// Marks a passed proposal as expired if its execution grace window has elapsed.
+    ///
+    /// Permissionless. Updates proposal status in persistent storage. Fails if the proposal
+    /// does not exist or has not passed its expiry deadline.
     pub fn expire_proposal(env: Env, proposal_id: u64) -> Result<(), types::GovernanceError> {
         contract::expire_proposal(&env, proposal_id)
     }
+
+    /// Queues a governance configuration update subject to the configured timelock.
+    ///
+    /// Requires admin authorization. Stores `PendingConfigUpdate` in instance storage and emits
+    /// a queue event. Fails if caller is not admin or `new_config` is invalid.
     pub fn queue_config_update(
         env: Env,
         admin: Address,
@@ -169,18 +214,41 @@ impl Governance {
     ) -> Result<(), types::GovernanceError> {
         contract::queue_config_update(&env, &admin, new_config)
     }
+
+    /// Applies the currently queued configuration update after its timelock expires.
+    ///
+    /// Permissionless once ready. Updates `Config` and clears pending update in instance storage.
+    /// Fails if no update is pending or timelock has not elapsed.
     pub fn execute_config_update(env: Env) -> Result<(), types::GovernanceError> {
         contract::execute_config_update(&env)
     }
+
+    /// Cancels a pending governance configuration update before execution.
+    ///
+    /// Requires admin authorization. Clears pending config update from instance storage.
+    /// Fails if caller is not admin or no config update is pending.
     pub fn cancel_config_update(env: Env, admin: Address) -> Result<(), types::GovernanceError> {
         contract::cancel_config_update(&env, &admin)
     }
+
+    /// Returns the currently queued configuration update, if any.
+    ///
+    /// Read-only; no authorization required. Reads instance storage.
     pub fn get_pending_config_update(env: Env) -> Option<types::PendingConfigUpdate> {
         contract::get_pending_config_update(&env)
     }
+
+    /// Returns a proposal by its numeric `id`.
+    ///
+    /// Read-only; no authorization required. Reads persistent storage.
+    /// Fails with `GovernanceError::ProposalNotFound` if the ID does not exist.
     pub fn get_proposal(env: Env, id: u64) -> Result<types::Proposal, types::GovernanceError> {
         contract::get_proposal(&env, id)
     }
+
+    /// Returns up to `limit` proposals matching `status`.
+    ///
+    /// Read-only; no authorization required. Reads persistent storage.
     pub fn get_proposals(
         env: Env,
         status: types::ProposalStatus,
@@ -188,6 +256,10 @@ impl Governance {
     ) -> Vec<types::Proposal> {
         contract::get_proposals(&env, status, limit)
     }
+
+    /// Returns a cursor-paginated page of proposal metadata starting at `cursor` (up to `limit` items).
+    ///
+    /// Read-only; no authorization required. Reads persistent storage.
     pub fn get_proposal_metadata_page(
         env: Env,
         cursor: u64,
@@ -195,18 +267,34 @@ impl Governance {
     ) -> types::ProposalMetadataPage {
         contract::get_proposal_metadata_page(&env, cursor, limit)
     }
+
+    /// Returns the vote record cast by `voter` on `proposal_id`, or `None` if they have not voted.
+    ///
+    /// Read-only; no authorization required. Reads persistent storage.
     pub fn get_vote(env: Env, proposal_id: u64, voter: Address) -> Option<types::VoteRecord> {
         contract::get_vote(&env, proposal_id, &voter)
     }
+
+    /// Returns the quorum snapshot and tally progress for `proposal_id`.
+    ///
+    /// Read-only; no authorization required. Fails with `GovernanceError::ProposalNotFound` if missing.
     pub fn query_quorum_snapshot(
         env: Env,
         proposal_id: u64,
     ) -> Result<types::QuorumSnapshot, types::GovernanceError> {
         contract::query_quorum_snapshot(&env, proposal_id)
     }
+
+    /// Returns the effective voting power (in token base units) for `voter`, including delegations.
+    ///
+    /// Read-only; no authorization required.
     pub fn get_vote_power(env: Env, voter: Address) -> i128 {
         contract::get_vote_power(&env, &voter)
     }
+
+    /// Sets the staking contract address used to query voter balances.
+    ///
+    /// Requires admin authorization. Updates instance storage. Fails if caller is not admin.
     pub fn set_staking_contract(
         env: Env,
         admin: Address,
@@ -214,15 +302,32 @@ impl Governance {
     ) -> Result<(), types::GovernanceError> {
         contract::set_staking_contract(&env, &admin, &staking)
     }
+
+    /// Returns the active governance configuration.
+    ///
+    /// Read-only; no authorization required. Fails with `GovernanceError::NotInitialized` if uninitialized.
     pub fn get_config(env: Env) -> Result<types::GovernanceConfig, types::GovernanceError> {
         contract::get_config(&env)
     }
+
+    /// Pauses state-changing governance operations.
+    ///
+    /// Requires admin authorization. Updates pause flag in instance storage and emits a `Paused` event.
     pub fn pause(env: Env, admin: Address) -> Result<(), types::GovernanceError> {
         contract::pause(&env, &admin)
     }
+
+    /// Unpauses governance operations, resuming proposal creation, voting, and execution.
+    ///
+    /// Requires admin authorization. Updates pause flag in instance storage and emits an `Unpaused` event.
     pub fn unpause(env: Env, admin: Address) -> Result<(), types::GovernanceError> {
         contract::unpause(&env, &admin)
     }
+
+    /// Delegates `delegator`'s voting power to `delegatee`.
+    ///
+    /// Requires `delegator` authorization and an unpaused contract. Updates delegation records in
+    /// persistent storage. Fails on self-delegation or circular delegation.
     pub fn delegate(
         env: Env,
         delegator: Address,
@@ -230,9 +335,17 @@ impl Governance {
     ) -> Result<(), types::GovernanceError> {
         contract::delegate(&env, &delegator, &delegatee)
     }
+
+    /// Revokes `delegator`'s active voting power delegation.
+    ///
+    /// Requires `delegator` authorization. Removes the delegation record from persistent storage.
     pub fn revoke_delegation(env: Env, delegator: Address) -> Result<(), types::GovernanceError> {
         contract::revoke_delegation(&env, &delegator)
     }
+
+    /// Returns the deposit amount (in stroops) locked for proposal `id`, if present.
+    ///
+    /// Read-only; no authorization required. Reads persistent storage.
     pub fn get_deposit(env: Env, id: u64) -> Option<i128> {
         contract::get_deposit(&env, id)
     }

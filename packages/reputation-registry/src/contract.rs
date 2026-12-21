@@ -4,13 +4,65 @@ use soroban_sdk::{symbol_short, Address, Env, Vec};
 
 const ACTIVITY_PAGE_SIZE: u32 = 50;
 
+/// Initializes the reputation registry with an administrator address.
+///
+/// # Authorization
+/// Requires `admin.require_auth()`. May only be called once.
+///
+/// # Arguments
+/// * `admin` — registry administrator address.
+///
+/// # Storage
+/// Writes instance key `DataKey::Admin` and extends instance TTL.
+///
+/// # Events
+/// None.
+///
+/// # Errors
+/// * [`ReputationError::AlreadyInitialized`] if the registry is already initialized.
 pub fn init(env: &Env, admin: &Address) -> Result<(), ReputationError> {
     admin.require_auth();
+    if env.storage().instance().has(&DataKey::Admin) {
+        return Err(ReputationError::AlreadyInitialized);
+    }
     env.storage().instance().set(&DataKey::Admin, admin);
     ttl::extend_instance(env);
     Ok(())
 }
 
+/// Records a reputation activity for `user`, updates their [`MoiScore`] and tier,
+/// and appends the entry to their paginated activity history.
+///
+/// The score is saturating-added and clamped to a maximum of `1000`.
+/// Tiers are assigned as: Bronze (`0..=199`), Silver (`200..=399`),
+/// Gold (`400..=599`), Platinum (`600..=799`), and Diamond (`800..=1000`).
+///
+/// # Authorization
+/// Requires `user.require_auth()`. Rejected while paused.
+/// Note (Issue #221): relies on callers invoking from trusted circle contracts
+/// for data integrity.
+///
+/// # Arguments
+/// * `user` — address whose reputation record is updated.
+/// * `t` — activity type constant (`ACTIVITY_JOIN = 0`, `ACTIVITY_CONTRIBUTE = 1`,
+///   `ACTIVITY_COMPLETE = 2`, `ACTIVITY_DEFAULT = 3`, `ACTIVITY_PAYOUT_RECEIVED = 4`).
+/// * `impact` — score points (`0..=1000`) to add to the user's score.
+///
+/// # Storage
+/// Extends instance TTL; reads and writes persistent keys `DataKey::Score(user)`,
+/// `DataKey::UserActivityCount(user)`, and `DataKey::UserActivityPage(user, page_index)`,
+/// extending their TTLs.
+///
+/// # Events
+/// * Always emits `(contract_address, "activity")` with [`ActivityRecorded`].
+/// * Emits `(contract_address, "score_up")` with [`ScoreUpdated`] when the score changes.
+///
+/// # Errors
+/// * [`ReputationError::ContractPaused`] if the contract is paused.
+/// * [`ReputationError::InvalidActivityType`] if `t > ACTIVITY_PAYOUT_RECEIVED`.
+/// * [`ReputationError::InvalidScoreImpact`] if `impact > 1000`.
+/// * [`ReputationError::Overflow`] if the activity counter or a circle/streak
+///   counter would overflow `u32`.
 pub fn record(env: &Env, user: &Address, t: u32, impact: u32) -> Result<(), ReputationError> {
     pause::when_not_paused(env).map_err(|_| ReputationError::ContractPaused)?;
     // Trust Model (Issue #221): This function relies entirely on cross-contract calls from
@@ -144,6 +196,23 @@ pub fn record(env: &Env, user: &Address, t: u32, impact: u32) -> Result<(), Repu
 // `DataKey::Score(Address)`, one persistent entry per user — confirmed by
 // reading both this function and `record()` above, which write/read the
 // same per-user key. No behavior change in this PR.
+/// Returns the stored [`MoiScore`] for user `u`, or a default zeroed Bronze record
+/// if the user has no recorded activity yet.
+///
+/// # Authorization
+/// Read-only; no caller auth required. Rejected while paused.
+///
+/// # Arguments
+/// * `u` — user address whose score record is queried.
+///
+/// # Storage
+/// Extends instance TTL; reads persistent key `DataKey::Score(u)` and extends its TTL.
+///
+/// # Events
+/// None.
+///
+/// # Errors
+/// * [`ReputationError::ContractPaused`] if the contract is paused.
 pub fn get_score(env: &Env, u: &Address) -> Result<MoiScore, ReputationError> {
     pause::when_not_paused(env).map_err(|_| ReputationError::ContractPaused)?;
     ttl::extend_instance(env);
@@ -163,10 +232,36 @@ pub fn get_score(env: &Env, u: &Address) -> Result<MoiScore, ReputationError> {
     }))
 }
 
-pub fn get_history(env: &Env, user: &Address, page: u32, page_size: u32) -> Vec<Activity> {
+/// Returns a paginated slice of recorded [`Activity`] entries for `user`.
+///
+/// # Authorization
+/// Read-only; no caller auth required. Rejected while paused.
+///
+/// # Arguments
+/// * `user` — user address whose history is queried.
+/// * `page` — zero-based page index (`u32`).
+/// * `page_size` — maximum number of activities to return; `0` returns an empty list.
+///
+/// # Storage
+/// Extends instance TTL; reads persistent key `DataKey::UserActivityCount(user)` and
+/// the required `DataKey::UserActivityPage(user, page_index)` entries, extending
+/// their TTLs.
+///
+/// # Events
+/// None.
+///
+/// # Errors
+/// * [`ReputationError::ContractPaused`] if the contract is paused.
+pub fn get_history(
+    env: &Env,
+    user: &Address,
+    page: u32,
+    page_size: u32,
+) -> Result<Vec<Activity>, ReputationError> {
+    pause::when_not_paused(env).map_err(|_| ReputationError::ContractPaused)?;
     let mut out = Vec::new(env);
     if page_size == 0 {
-        return out;
+        return Ok(out);
     }
     ttl::extend_instance(env);
     let count_key = DataKey::UserActivityCount(user.clone());
@@ -174,7 +269,7 @@ pub fn get_history(env: &Env, user: &Address, page: u32, page_size: u32) -> Vec<
     ttl::extend_persistent(env, &count_key);
     let start = page.saturating_mul(page_size);
     if start >= total {
-        return out;
+        return Ok(out);
     }
     let end = start.saturating_add(page_size).min(total);
     let mut current_page_idx = u32::MAX;
@@ -194,9 +289,29 @@ pub fn get_history(env: &Env, user: &Address, page: u32, page_size: u32) -> Vec<
             }
         }
     }
-    out
+    Ok(out)
 }
 
+/// Pauses all registry operations guarded by `when_not_paused` (emergency stop).
+///
+/// # Authorization
+/// Caller `a` must match the stored admin; delegates auth verification and state
+/// update to `common::pause::pause`.
+///
+/// # Arguments
+/// * `a` — registry administrator address.
+///
+/// # Storage
+/// Reads instance key `DataKey::Admin`, extends instance TTL, and updates the
+/// pause flag via `common::pause::pause`.
+///
+/// # Events
+/// Emits the pause event from `common::pause::pause`.
+///
+/// # Errors
+/// * [`ReputationError::NotInitialized`] if the registry has not been initialized.
+/// * [`ReputationError::Unauthorized`] if `a` does not match the stored admin.
+/// * [`ReputationError::ContractPaused`] if `common::pause::pause` returns an error.
 pub fn pause(env: &Env, a: &Address) -> Result<(), ReputationError> {
     let s: Address = env
         .storage()
@@ -210,6 +325,26 @@ pub fn pause(env: &Env, a: &Address) -> Result<(), ReputationError> {
     pause::pause(env, a).map_err(|_| ReputationError::ContractPaused)
 }
 
+/// Resumes registry operations after a pause.
+///
+/// # Authorization
+/// Caller `a` must match the stored admin; delegates auth verification and state
+/// update to `common::pause::unpause`.
+///
+/// # Arguments
+/// * `a` — registry administrator address.
+///
+/// # Storage
+/// Reads instance key `DataKey::Admin`, extends instance TTL, and updates the
+/// pause flag via `common::pause::unpause`.
+///
+/// # Events
+/// Emits the unpause event from `common::pause::unpause`.
+///
+/// # Errors
+/// * [`ReputationError::NotInitialized`] if the registry has not been initialized.
+/// * [`ReputationError::Unauthorized`] if `a` does not match the stored admin.
+/// * [`ReputationError::ContractPaused`] if `common::pause::unpause` returns an error.
 pub fn unpause(env: &Env, a: &Address) -> Result<(), ReputationError> {
     let s: Address = env
         .storage()

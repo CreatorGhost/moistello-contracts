@@ -283,8 +283,8 @@ mod fp_tests {
         // (a * b) / b == a when no rounding loss occurs.
         let a = 5 * SCALAR;
         let b = 4 * SCALAR;
-        let product = fp_mul(a, b).unwrap(); // 20.0
-        let result = fp_div(product, b).unwrap(); // 20.0 / 4.0 = 5.0
+        let product = fp_mul(a, b).expect("fp_mul should succeed"); // 20.0
+        let result = fp_div(product, b).expect("fp_div should succeed"); // 20.0 / 4.0 = 5.0
         assert_eq!(result, a);
     }
 
@@ -292,8 +292,8 @@ mod fp_tests {
     fn fp_add_sub_inverse() {
         let a = 123_456_789_i128;
         let b = 987_654_321_i128;
-        let sum = fp_add(a, b).unwrap();
-        let back = fp_sub(sum, b).unwrap();
+        let sum = fp_add(a, b).expect("fp_add should succeed");
+        let back = fp_sub(sum, b).expect("fp_sub should succeed");
         assert_eq!(back, a);
     }
 
@@ -308,5 +308,164 @@ mod fp_tests {
     fn scalar_represents_one() {
         // Multiplying two "1.0" values must yield "1.0".
         assert_eq!(fp_mul(SCALAR, SCALAR), Ok(SCALAR));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Exact (hi, lo) 256-bit product of two u128 values for overflow-free reference checks.
+    fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+        let mask = u64::MAX as u128;
+        let a_lo = a & mask;
+        let a_hi = a >> 64;
+        let b_lo = b & mask;
+        let b_hi = b >> 64;
+
+        let p0 = a_lo * b_lo;
+        let p1 = a_lo * b_hi;
+        let p2 = a_hi * b_lo;
+        let p3 = a_hi * b_hi;
+
+        let mid = (p0 >> 64) + (p1 & mask) + (p2 & mask);
+        let lo = (p0 & mask) | ((mid & mask) << 64);
+        let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
+        (hi, lo)
+    }
+
+    fn u64_boundary_strategy() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            Just(0u64),
+            Just(1u64),
+            Just(2u64),
+            Just(u64::MAX - 1),
+            Just(u64::MAX),
+            any::<u64>(),
+        ]
+    }
+
+    fn u128_boundary_strategy() -> impl Strategy<Value = u128> {
+        prop_oneof![
+            Just(0u128),
+            Just(1u128),
+            Just(2u128),
+            Just(u64::MAX as u128),
+            Just((u64::MAX as u128) + 1),
+            Just(u128::MAX - 1),
+            Just(u128::MAX),
+            any::<u128>(),
+        ]
+    }
+
+    #[test]
+    fn deterministic_boundaries_never_panic() {
+        let cases: &[(u128, u128, u128)] = &[
+            (0, 0, 0),
+            (0, u128::MAX, 1),
+            (u128::MAX, 1, 1),
+            (u128::MAX, 1, u128::MAX),
+            (u128::MAX, u128::MAX, u128::MAX),
+            (u128::MAX, u128::MAX, 1),
+            (u128::MAX, 2, 2),
+            (u64::MAX as u128, u64::MAX as u128, 1),
+            (u64::MAX as u128, u64::MAX as u128, u64::MAX as u128),
+            ((u64::MAX as u128) + 1, (u64::MAX as u128) + 1, 2),
+        ];
+
+        for &(a, b, denom) in cases {
+            let floor_res = mul_div_floor(a, b, denom);
+            let ceil_res = mul_div_ceil(a, b, denom);
+
+            if denom == 0 {
+                assert!(floor_res.is_none(), "denom=0 must not succeed for floor");
+                assert!(ceil_res.is_none(), "denom=0 must not succeed for ceil");
+                continue;
+            }
+
+            // Whenever product fits in u128, result must be exact and floor <= ceil <= floor + 1.
+            let (hi, lo) = mul_u128_wide(a, b);
+            if hi == 0 {
+                let expected_floor = lo / denom;
+                let expected_ceil = if lo % denom == 0 {
+                    expected_floor
+                } else {
+                    expected_floor + 1
+                };
+                assert_eq!(floor_res, Some(expected_floor), "a={a} b={b} d={denom}");
+                assert_eq!(ceil_res, Some(expected_ceil), "a={a} b={b} d={denom}");
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        #[test]
+        fn fuzz_u64_mul_div_exact_and_no_panic(
+            a in u64_boundary_strategy(),
+            b in u64_boundary_strategy(),
+            denom in u64_boundary_strategy(),
+        ) {
+            let a128 = a as u128;
+            let b128 = b as u128;
+            let d128 = denom as u128;
+
+            let floor_res = mul_div_floor(a128, b128, d128);
+            let ceil_res = mul_div_ceil(a128, b128, d128);
+
+            if denom == 0 {
+                prop_assert!(floor_res.is_none());
+                prop_assert!(ceil_res.is_none());
+            } else {
+                let product = a128 * b128; // cannot overflow u128 for u64 inputs
+                let expected_floor = product / d128;
+                let expected_ceil = if product % d128 == 0 {
+                    expected_floor
+                } else {
+                    expected_floor + 1
+                };
+
+                prop_assert_eq!(floor_res, Some(expected_floor));
+                prop_assert_eq!(ceil_res, Some(expected_ceil));
+            }
+        }
+
+        #[test]
+        fn fuzz_u128_mul_div_boundaries_and_overflow_safety(
+            a in u128_boundary_strategy(),
+            b in u128_boundary_strategy(),
+            denom in u128_boundary_strategy(),
+        ) {
+            let floor_res = mul_div_floor(a, b, denom);
+            let ceil_res = mul_div_ceil(a, b, denom);
+
+            if denom == 0 {
+                prop_assert!(floor_res.is_none());
+                prop_assert!(ceil_res.is_none());
+                return Ok(());
+            }
+
+            let (hi, lo) = mul_u128_wide(a, b);
+            if hi == 0 {
+                let expected_floor = lo / denom;
+                let expected_ceil = if lo % denom == 0 {
+                    expected_floor
+                } else {
+                    expected_floor + 1
+                };
+                prop_assert_eq!(floor_res, Some(expected_floor));
+                prop_assert_eq!(ceil_res, Some(expected_ceil));
+            } else if hi >= denom {
+                // True quotient is >= 2^128, so it cannot fit in u128.
+                prop_assert!(floor_res.is_none());
+                prop_assert!(ceil_res.is_none());
+            } else if let (Some(f), Some(c)) = (floor_res, ceil_res) {
+                // If the helper supports intermediate > u128, floor and ceil must stay ordered.
+                prop_assert!(f <= c);
+                prop_assert!(c - f <= 1);
+            }
+        }
     }
 }

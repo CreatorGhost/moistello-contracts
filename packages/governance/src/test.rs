@@ -628,4 +628,32 @@ mod tests {
         }
         assert!(client.get_pending_config_update().is_none());
     }
+
+    #[test]
+    fn test_vote_and_proposal_survive_ledger_advance() {
+        let env = Env::default();
+        let (client, admin) = setup(&env);
+        let config = create_config();
+        let action = pause_test_action(&env, &admin);
+        let description = BytesN::from_array(&env, &[7u8; 32]);
+        let proposal_id =
+            client.create_proposal(&admin, &config.proposal_deposit, &action, &description);
+
+        let voter = Address::generate(&env);
+        client.cast_vote(&voter, &proposal_id, &VoteType::For);
+
+        // Advance past the 4096-ledger test-env default TTL to verify TTL
+        // extension on persistent Vote and Proposal entries.
+        env.ledger().with_mut(|li| li.sequence_number += 5_000);
+
+        let vote_record = client
+            .get_vote(&proposal_id, &voter)
+            .expect("vote should remain readable after ledger advance");
+        assert_eq!(vote_record.voter, voter);
+        assert_eq!(vote_record.vote, VoteType::For);
+        assert_eq!(vote_record.vote_power, 1);
+
+        let proposal = client.get_proposal(&proposal_id);
+        assert_eq!(proposal.votes_for, 1);
+    }
 }

@@ -4,6 +4,8 @@ Purpose: Proposal-based on-chain governance. Proposals carry an executable actio
 
 ## Entry points
 
+Full rustdoc comments covering authorization, arguments/units, storage keys, emitted events, and error cases are maintained in [`src/contract.rs`](src/contract.rs) and [`src/lib.rs`](src/lib.rs).
+
 - `init(admin, config)` — initialize with GovernanceConfig
 - `create_proposal(proposer, deposit_amount, action, description)` — create a proposal; returns u64 proposal id
 - `cast_vote(voter, proposal_id, vote)` — cast For/Against/Abstain vote
