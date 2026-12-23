@@ -121,6 +121,22 @@ On Soroban, `#[contracterror]` enums serialize on-chain as numeric `u32` codes i
 - **Immutability:** Never renumber or reuse a published numeric code. Deprecate obsolete variants in place and add new variants at the end of the package's slice.
 - **Source of truth:** Keep numeric discriminants synchronized with `#[contracterror]` definitions and enforced by unit tests in each crate.
 
+### Adding or retiring a variant safely
+
+1. **Adding:** append the new variant at the end of the crate's range with the
+   next unused discriminant. Never insert it between existing variants or
+   reuse a gap — that would renumber nothing on-chain but would desync any
+   client/indexer map that assumes contiguous codes.
+2. **Retiring ("burning") a code:** delete the Rust variant but keep its
+   number permanently reserved — never let a later variant reuse it. A real
+   example already in this codebase: `governance-token`'s `TokenError` range
+   jumps from `14` (`InvalidExpirationLedger`) straight to `16`
+   (`CannotTransferToSelf`); `15` was a retired variant and stays burned.
+3. **Client checklist when a variant changes:** (a) regenerate the Go
+   `ClassifySorobanError` map in `MOISTELLO_FIXES.md`/backend config, (b) keep
+   a `default:` fallback for unmapped codes so old clients degrade instead of
+   panicking, (c) never treat an unmapped code as success.
+
 ## Package Error Tables
 
 ### `packages/common` (`1000–1999`)

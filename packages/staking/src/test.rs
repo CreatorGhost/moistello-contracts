@@ -1256,3 +1256,39 @@ fn test_get_stake_stays_empty_after_rejected_stake() {
     assert!(staking_client.try_stake(&user, &0, &1).is_err());
     assert!(staking_client.get_stake(&user).is_none());
 }
+
+// =============================================================================
+// Issue #855 – slashing conservation at boundary percentages
+// =============================================================================
+
+#[test]
+fn test_slash_conserves_total_at_boundary_percentages() {
+    let stake_amount: i128 = 100_0000000;
+
+    // 0% shortfall is rejected outright — stake must stay untouched.
+    let (_env, admin, user, token) = setup_test_env();
+    let staking_client = deploy_staking_contract(&_env, &admin, &token);
+    staking_client.stake(&user, &stake_amount, &1);
+    assert!(staking_client.try_slash(&admin, &user, &0).is_err());
+    assert_eq!(staking_client.get_stake(&user).unwrap().amount, stake_amount);
+
+    // 1%, 50%, 99% shortfalls: remaining + slashed must equal the original stake.
+    for pct in [1, 50, 99] {
+        let (env, admin, user, token) = setup_test_env();
+        let staking_client = deploy_staking_contract(&env, &admin, &token);
+        staking_client.stake(&user, &stake_amount, &1);
+        let shortfall = stake_amount * pct / 100;
+        let slashed = staking_client.slash(&admin, &user, &shortfall);
+        let remaining = staking_client.get_stake(&user).map(|s| s.amount).unwrap_or(0);
+        assert!(remaining >= 0 && slashed >= 0);
+        assert_eq!(remaining + slashed, stake_amount);
+    }
+
+    // 100% shortfall removes the stake entirely — no negative balance remains.
+    let (env, admin, user, token) = setup_test_env();
+    let staking_client = deploy_staking_contract(&env, &admin, &token);
+    staking_client.stake(&user, &stake_amount, &1);
+    let slashed = staking_client.slash(&admin, &user, &stake_amount);
+    assert_eq!(slashed, stake_amount);
+    assert!(staking_client.get_stake(&user).is_none());
+}

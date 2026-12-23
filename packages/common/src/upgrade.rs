@@ -51,6 +51,14 @@ pub fn set_implementation(
     Ok(())
 }
 
+/// Replaces this contract's Wasm bytecode in place.
+///
+/// Authorization: only the caller passed as `admin` may invoke this — it must
+/// match the contract's own stored admin address and pass `require_auth()`;
+/// there is no separate allowlist. Storage-layout compatibility requirements
+/// and the explicit no-rollback cases/recovery steps for this call are
+/// documented in `docs/UPGRADE.md` (sections 1 and 5) rather than repeated
+/// here, since they're per-contract and go stale fast if duplicated in code.
 pub fn upgrade_contract(
     env: &Env,
     admin: &Address,
