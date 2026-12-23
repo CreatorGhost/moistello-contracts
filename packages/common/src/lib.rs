@@ -61,6 +61,7 @@
 /// ```
 pub mod access;
 pub mod explorer;
+pub mod fixed_point_math;
 pub mod math;
 pub mod pause;
 pub mod reentrancy;

@@ -67,15 +67,103 @@ pub fn fp_sub(a: i128, b: i128) -> Result<i128, MathError> {
     a.checked_sub(b).ok_or(MathError::Underflow)
 }
 
+/// Computes `a * b / d` with a 256-bit intermediate product, truncating
+/// toward zero (same rounding as `i128::checked_div`).
+///
+/// The fast path stays in `i128`; only when `a * b` does not fit is the
+/// product widened, so large operands whose *result* fits no longer fail.
+///
+/// # Errors
+/// * [`MathError::DivisionByZero`] when `d == 0`.
+/// * [`MathError::Overflow`] when the final quotient does not fit in `i128`.
+///   The value is never wrapped or clamped.
+pub fn mul_div(a: i128, b: i128, d: i128) -> Result<i128, MathError> {
+    if d == 0 {
+        return Err(MathError::DivisionByZero);
+    }
+    if let Some(p) = a.checked_mul(b) {
+        return p.checked_div(d).ok_or(MathError::Overflow);
+    }
+    let negative = (a < 0) ^ (b < 0) ^ (d < 0);
+    let (hi, lo) = wide_mul(a.unsigned_abs(), b.unsigned_abs());
+    let q = wide_div(hi, lo, d.unsigned_abs()).ok_or(MathError::Overflow)?;
+    if negative {
+        if q > i128::MAX as u128 + 1 {
+            return Err(MathError::Overflow);
+        }
+        Ok((q as i128).wrapping_neg())
+    } else {
+        i128::try_from(q).map_err(|_| MathError::Overflow)
+    }
+}
+
+/// Full 128x128 -> 256-bit unsigned product as `(hi, lo)`.
+fn wide_mul(a: u128, b: u128) -> (u128, u128) {
+    const MASK: u128 = u64::MAX as u128;
+    let (a_hi, a_lo) = (a >> 64, a & MASK);
+    let (b_hi, b_lo) = (b >> 64, b & MASK);
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+    let mid = (ll >> 64) + (lh & MASK) + (hl & MASK);
+    let lo = (ll & MASK) | (mid << 64);
+    let hi = hh + (lh >> 64) + (hl >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+/// Divides the 256-bit value `(hi, lo)` by `d`, returning
+/// `(quotient, remainder)`; `None` if `d == 0` or the quotient does not fit
+/// in `u128` (i.e. `hi >= d`).
+fn wide_div_rem(hi: u128, lo: u128, d: u128) -> Option<(u128, u128)> {
+    if d == 0 || hi >= d {
+        return None;
+    }
+    let mut rem = hi;
+    let mut q: u128 = 0;
+    for i in (0..128).rev() {
+        let carry = rem >> 127;
+        rem = (rem << 1) | ((lo >> i) & 1);
+        q <<= 1;
+        if carry == 1 || rem >= d {
+            rem = rem.wrapping_sub(d);
+            q |= 1;
+        }
+    }
+    Some((q, rem))
+}
+
+fn wide_div(hi: u128, lo: u128, d: u128) -> Option<u128> {
+    wide_div_rem(hi, lo, d).map(|(q, _)| q)
+}
+
+/// `floor(a * b / d)` for unsigned values with a 256-bit intermediate.
+/// `None` when `d == 0` or the quotient does not fit in `u128`; never wraps.
+pub fn mul_div_floor(a: u128, b: u128, d: u128) -> Option<u128> {
+    let (hi, lo) = wide_mul(a, b);
+    wide_div_rem(hi, lo, d).map(|(q, _)| q)
+}
+
+/// `ceil(a * b / d)` for unsigned values with a 256-bit intermediate.
+/// `None` when `d == 0` or the rounded-up quotient does not fit in `u128`.
+pub fn mul_div_ceil(a: u128, b: u128, d: u128) -> Option<u128> {
+    let (hi, lo) = wide_mul(a, b);
+    let (q, rem) = wide_div_rem(hi, lo, d)?;
+    if rem == 0 {
+        Some(q)
+    } else {
+        q.checked_add(1)
+    }
+}
+
 /// Multiplies two fixed-point values and re-scales by `SCALAR`.
 ///
-/// The intermediate product `a * b` is first computed exactly in `i128`; the
-/// result is then divided by `SCALAR` to keep the output in the same
-/// fixed-point domain.  Returns `MathError::Overflow` if the intermediate
-/// product overflows `i128`.
+/// Computed as `a * b / SCALAR` with a 256-bit intermediate (see
+/// [`mul_div`]), so the product of two large values succeeds whenever the
+/// re-scaled result fits in `i128`.  Returns `MathError::Overflow` (never a
+/// wrapped or clamped value) when the result itself does not fit.
 pub fn fp_mul(a: i128, b: i128) -> Result<i128, MathError> {
-    let product = a.checked_mul(b).ok_or(MathError::Overflow)?;
-    product.checked_div(SCALAR).ok_or(MathError::Overflow)
+    mul_div(a, b, SCALAR)
 }
 
 /// Divides `a` by `b` in fixed-point.
@@ -83,13 +171,10 @@ pub fn fp_mul(a: i128, b: i128) -> Result<i128, MathError> {
 /// Pre-scales `a` by `SCALAR` before dividing so that the quotient is
 /// expressed in the same fixed-point domain.  Returns
 /// `MathError::DivisionByZero` when `b == 0` and `MathError::Overflow` if the
-/// pre-scaled numerator overflows `i128`.
+/// quotient does not fit in `i128` (the pre-scaled numerator is widened, so
+/// it alone no longer causes a spurious overflow).
 pub fn fp_div(a: i128, b: i128) -> Result<i128, MathError> {
-    if b == 0 {
-        return Err(MathError::DivisionByZero);
-    }
-    let scaled = a.checked_mul(SCALAR).ok_or(MathError::Overflow)?;
-    scaled.checked_div(b).ok_or(MathError::Overflow)
+    mul_div(a, SCALAR, b)
 }
 
 // ── Shares / proportional distribution ───────────────────────────────────────
@@ -344,8 +429,10 @@ mod fp_tests {
 
     #[test]
     fn fp_div_overflow_on_prescale() {
-        // Scaling i128::MAX by SCALAR would overflow the numerator.
-        assert_eq!(fp_div(i128::MAX, SCALAR), Err(MathError::Overflow));
+        // The pre-scaled numerator is widened, so MAX / 1.0 is exact (#923)...
+        assert_eq!(fp_div(i128::MAX, SCALAR), Ok(i128::MAX));
+        // ...while a quotient that does not fit is still a typed error.
+        assert_eq!(fp_div(i128::MAX, 1), Err(MathError::Overflow));
     }
 
     #[test]
@@ -545,5 +632,49 @@ mod tests {
                 prop_assert!(c - f <= 1);
             }
         }
+    }
+
+    // ── mul_div / wide fixed-point (#923) ───────────────────────────────────
+
+    #[test]
+    fn mul_div_matches_narrow_path() {
+        assert_eq!(mul_div(6, 7, 3), Ok(14));
+        assert_eq!(mul_div(-7, 3, 2), Ok(-10)); // truncates toward zero
+        assert_eq!(mul_div(7, -3, -2), Ok(10));
+        assert_eq!(mul_div(1, 1, 0), Err(MathError::DivisionByZero));
+    }
+
+    #[test]
+    fn fp_mul_large_operands_whose_result_fits() {
+        let big = i128::MAX / 3;
+        assert_eq!(fp_mul(big, 2 * SCALAR), Ok(big * 2));
+        assert_eq!(fp_mul(i128::MAX, SCALAR), Ok(i128::MAX));
+        assert_eq!(fp_mul(i128::MIN, SCALAR), Ok(i128::MIN));
+        assert_eq!(fp_mul(-big, 2 * SCALAR), Ok(-big * 2));
+    }
+
+    #[test]
+    fn fp_mul_result_overflow_is_typed_error() {
+        assert_eq!(fp_mul(i128::MAX, 2 * SCALAR), Err(MathError::Overflow));
+        assert_eq!(fp_mul(i128::MIN, -SCALAR), Err(MathError::Overflow));
+        assert_eq!(fp_mul(i128::MIN, i128::MIN), Err(MathError::Overflow));
+    }
+
+    #[test]
+    fn fp_div_large_numerator_whose_result_fits() {
+        // a * SCALAR overflows i128, the quotient does not.
+        assert_eq!(fp_div(i128::MAX, SCALAR), Ok(i128::MAX));
+        assert_eq!(fp_div(i128::MAX / 2, 4 * SCALAR), Ok(i128::MAX / 8));
+        assert_eq!(fp_div(i128::MAX, 1), Err(MathError::Overflow));
+        assert_eq!(fp_div(1, 0), Err(MathError::DivisionByZero));
+    }
+
+    #[test]
+    fn wide_mul_div_round_trip() {
+        let (hi, lo) = wide_mul(u128::MAX, u128::MAX);
+        assert_eq!(wide_div(hi, lo, u128::MAX), Some(u128::MAX));
+        assert_eq!(wide_div(hi, lo, u128::MAX - 1), None);
+        let (hi, lo) = wide_mul(1 << 100, 1 << 100);
+        assert_eq!(wide_div(hi, lo, 1 << 90), Some(1 << 110));
     }
 }
