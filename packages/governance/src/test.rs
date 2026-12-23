@@ -671,13 +671,13 @@ mod tests {
         client.cast_vote(&voter, &proposal_id, &VoteType::For);
 
         // Cannot execute before voting period & timelock
-        assert!(client.try_execute(&proposal_id).is_err());
+        assert!(client.try_execute_proposal(&proposal_id).is_err());
 
         // Advance past voting period and timelock delay
         env.ledger().with_mut(|li| {
             li.timestamp += config.voting_period_seconds + config.timelock_seconds + 1;
         });
-        client.execute(&proposal_id);
+        client.execute_proposal(&proposal_id);
 
         // Cancelled proposal cannot be executed
         let proposal_id_2 =
@@ -686,6 +686,6 @@ mod tests {
         env.ledger().with_mut(|li| {
             li.timestamp += config.voting_period_seconds + config.timelock_seconds + 1;
         });
-        assert!(client.try_execute(&proposal_id_2).is_err());
+        assert!(client.try_execute_proposal(&proposal_id_2).is_err());
     }
 }

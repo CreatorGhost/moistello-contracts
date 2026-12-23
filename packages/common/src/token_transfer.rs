@@ -166,7 +166,6 @@ mod tests {
 
     #[test]
     fn test_transfer_from_contract_success_and_error_paths() {
-    fn test_transfer_to_contract_success_and_error_paths() {
         let env = Env::default();
         env.mock_all_auths();
         let contract_id = env.register(TokenTransferTestContract, ());
@@ -188,6 +187,22 @@ mod tests {
             );
             assert_eq!(
                 transfer_from_contract(&env, &token.address(), &recipient, &120),
+                Ok(())
+            );
+        });
+
+        assert_eq!(client.balance(&contract_id), 180);
+        assert_eq!(client.balance(&recipient), 120);
+    }
+
+    #[test]
+    fn test_transfer_to_contract_success_and_error_paths() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(TokenTransferTestContract, ());
+        let admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(admin);
+        let client = StellarAssetClient::new(&env, &token.address());
         let sender = Address::generate(&env);
 
         client.mint(&sender, &400);
@@ -207,8 +222,6 @@ mod tests {
             );
         });
 
-        assert_eq!(client.balance(&contract_id), 180);
-        assert_eq!(client.balance(&recipient), 120);
         assert_eq!(client.balance(&sender), 250);
         assert_eq!(client.balance(&contract_id), 150);
     }

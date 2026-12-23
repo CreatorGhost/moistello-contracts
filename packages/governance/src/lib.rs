@@ -3,6 +3,8 @@
 mod arithmetic_tests;
 mod contract;
 #[cfg(test)]
+mod pause_auth_tests;
+#[cfg(test)]
 mod test;
 mod types;
 use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, Vec};
