@@ -111,6 +111,15 @@ Persistent unless noted:
 | `TreasuryWithdrawn { caller, amount, daily_total }` | — | #478 treasury withdrawal |
 | `AuctionCancelled { round, cancelled_by, refunded_bidder, refunded_amount }` | — | auction cancelled |
 
+## Payout algorithms (#859)
+
+Implemented in [`src/payout.rs`](src/payout.rs); all four resolve the round's recipient from `Members`/`payout_bitmap`, skipping positions already paid:
+
+- **Random** (`resolve_random`) — positions are shuffled via `common::vrf::shuffle_positions(max_members, round * 1000)`, a VRF-seeded shuffle so the order is unpredictable before the round but verifiable after. The first unpaid active position in shuffled order wins; if the VRF path finds none (e.g. stale shuffle), it falls back to a plain sequential scan of positions, then a scan of `Members` itself. No tie exists — VRF output yields one ordering.
+- **Fixed** (`resolve_fixed`) — deterministic: `position = round % max_members`; the active member at that position wins. No randomness, no ties.
+- **Auction** (`resolve_auction`) — the bid with the highest `discount_bips` for the round wins; comparison is `>=`, so among equal-highest bids the **last one recorded** wins (later bid overwrites the stored winner).
+- **Merit/vote** (`resolve_vote`) — quadratic-weighted voting (`voting::vote_weight`); weight tallies accumulate per nominee and the winner is the highest tally. Comparison is strict `>`, so among equal-highest tallies the **first candidate encountered** in map-iteration order wins. Quorum requires cast weight ≥ `floor(active_members / 2) + 1`.
+
 ## Invariants
 - Contribution amount must exactly match `CircleConfig.contribution_amount` for the round.
 - A member may contribute at most once per round (`AlreadyContributed`).

@@ -67,6 +67,21 @@ Pause:
 | 3 | `TIER_PLATINUM` | governance voting |
 | 4 | `TIER_DIAMOND` | zero collateral |
 
+## MoiScore data sources (#860)
+
+Implemented in [`src/scoring.rs`](src/scoring.rs); `MoiScore` (0-1000) is a single stored value, updated in place on each event — there is no separate periodic snapshot job in this codebase, so "refresh" means the next qualifying on-chain call recomputes and overwrites it directly.
+
+| Factor | Source event | Formula contribution |
+|---|---|---|
+| Time-weighted contribution | `record_weighted_payment` (circle `contribute`) | `10 * min(time_weight_bps,10000) / 10000`, floored |
+| Streak | same call, `storage::get_streak`/`increment_streak` | `min(streak,10) * 5`, capped at 50 |
+| Volume | contribution `amount` | `min(amount / 100 USDC, 20)` |
+| Completion | `record_circle_completion` | flat `+100` |
+| Default | `record_default` | flat `-200` |
+| Recency/inactivity | `apply_inactivity_decay(days_inactive)` | `-5` per 30 days inactive |
+
+All updates are `saturating_add`/`saturating_sub`, clamped to `[0, 1000]`. Each write is also logged to the per-user activity history (`storage::add_activity`) so the running score can be reconstructed from the event/activity log.
+
 ## Invariants
 - Score-modifying functions require the member's auth (`member.require_auth()`).
 - All score writes are gated by `when_not_paused` (`ContractPaused`).
