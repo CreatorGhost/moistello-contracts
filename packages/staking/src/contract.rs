@@ -173,11 +173,29 @@ pub fn unstake(env: &Env, user: &Address) -> Result<(), StakingError> {
         .checked_add(UNBONDING_PERIOD_SECONDS)
         .ok_or(StakingError::Overflow)?;
 
-    // Create unbonding position
-    let unbonding_position = UnbondingPosition {
-        amount: stake_position.amount,
-        unbonding_start_time: current_time,
-        claimable_time,
+    // #937: a user can re-stake while an earlier unstake is still unclaimed.
+    // Writing a fresh UnbondingPosition would overwrite (and strand) the
+    // earlier amount, so merge into it instead. The merged position is only
+    // claimable once BOTH cooldowns have passed (the later claimable_time),
+    // so no token ever skips its own 14-day unbonding window.
+    let existing: Option<UnbondingPosition> = env
+        .storage()
+        .instance()
+        .get(&DataKey::Unbonding(user.clone()));
+    let unbonding_position = match existing {
+        Some(prev) => UnbondingPosition {
+            amount: prev
+                .amount
+                .checked_add(stake_position.amount)
+                .ok_or(StakingError::Overflow)?,
+            unbonding_start_time: prev.unbonding_start_time,
+            claimable_time: prev.claimable_time.max(claimable_time),
+        },
+        None => UnbondingPosition {
+            amount: stake_position.amount,
+            unbonding_start_time: current_time,
+            claimable_time,
+        },
     };
 
     // Store unbonding position
@@ -223,7 +241,7 @@ pub fn unstake(env: &Env, user: &Address) -> Result<(), StakingError> {
     UnstakeInitiated {
         user: user.clone(),
         amount: stake_position.amount,
-        claimable_time,
+        claimable_time: unbonding_position.claimable_time,
     }
     .publish(env);
 
@@ -995,6 +1013,7 @@ pub fn execute_slash(env: &Env, admin: &Address, user: &Address) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soroban_sdk::testutils::Address as _;
     use soroban_sdk::Env;
 
     #[test]
