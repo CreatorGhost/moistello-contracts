@@ -1,0 +1,63 @@
+name: WASM Size Regression Check
+
+on:
+  pull_request:
+    paths:
+      - "packages/**"
+      - ".github/workflows/wasm-size-check.yml"
+
+jobs:
+  check-wasm-size:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build WASM
+        run: |
+          cd packages/circle-factory
+          cargo build --target wasm32-unknown-unknown --release
+          cd ../circle
+          cargo build --target wasm32-unknown-unknown --release
+          cd ../governance-token
+          cargo build --target wasm32-unknown-unknown --release
+
+      - name: Check WASM sizes
+        run: |
+          FACTORY_SIZE=$(stat -f%z target/wasm32-unknown-unknown/release/moistello_factory.wasm 2>/dev/null || stat -c%s target/wasm32-unknown-unknown/release/moistello_factory.wasm)
+          CIRCLE_SIZE=$(stat -f%z target/wasm32-unknown-unknown/release/moistello_circle.wasm 2>/dev/null || stat -c%s target/wasm32-unknown-unknown/release/moistello_circle.wasm)
+          GOV_SIZE=$(stat -f%z target/wasm32-unknown-unknown/release/moistello_governance.wasm 2>/dev/null || stat -c%s target/wasm32-unknown-unknown/release/moistello_governance.wasm)
+          
+          FACTORY_LIMIT=1048576
+          CIRCLE_LIMIT=1048576
+          GOV_LIMIT=1048576
+          
+          FAIL=0
+          if [ "$FACTORY_SIZE" -gt "$FACTORY_LIMIT" ]; then
+            echo "❌ Factory WASM too large: $FACTORY_SIZE > $FACTORY_LIMIT bytes"
+            FAIL=1
+          else
+            echo "✓ Factory WASM: $FACTORY_SIZE bytes (limit: $FACTORY_LIMIT)"
+          fi
+          
+          if [ "$CIRCLE_SIZE" -gt "$CIRCLE_LIMIT" ]; then
+            echo "❌ Circle WASM too large: $CIRCLE_SIZE > $CIRCLE_LIMIT bytes"
+            FAIL=1
+          else
+            echo "✓ Circle WASM: $CIRCLE_SIZE bytes (limit: $CIRCLE_LIMIT)"
+          fi
+          
+          if [ "$GOV_SIZE" -gt "$GOV_LIMIT" ]; then
+            echo "❌ Governance WASM too large: $GOV_SIZE > $GOV_LIMIT bytes"
+            FAIL=1
+          else
+            echo "✓ Governance WASM: $GOV_SIZE bytes (limit: $GOV_LIMIT)"
+          fi
+          
+          exit $FAIL
