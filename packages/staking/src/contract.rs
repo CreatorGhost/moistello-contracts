@@ -668,12 +668,7 @@ pub fn top_up(env: &Env, user: &Address, amount: i128) -> Result<(), StakingErro
     // Preserves accumulated time-weight: initial_amount * (now - start_time)
     // = new_amount * (now - effective_start_time)
     let elapsed = current_time.saturating_sub(stake_position.start_time);
-    let weighted_duration = if new_amount > 0 {
-        ((stake_position.amount as u128).saturating_mul(elapsed as u128) / (new_amount as u128))
-            as u64
-    } else {
-        0
-    };
+    let weighted_duration = weighted_duration(stake_position.amount, elapsed, new_amount)?;
     let effective_start_time = current_time.saturating_sub(weighted_duration);
 
     // CRITICAL: unlock_time remains UNCHANGED
@@ -717,6 +712,50 @@ pub fn top_up(env: &Env, user: &Address, amount: i128) -> Result<(), StakingErro
     Ok(())
 }
 
+/// `floor(amount * elapsed / span)` for reward accrual, computed without a
+/// full-width product so it is exact for any `amount` and never wraps.
+///
+/// Splits `amount = q * span + r`: `q * elapsed` is checked, and
+/// `r * elapsed` fits in `u128` because both factors are below `2^64`.
+///
+/// # Errors
+/// * `StakingError::InvalidAmount` if `amount` is negative or `span == 0`.
+/// * `StakingError::Overflow` if the result does not fit in `i128` (only
+///   possible when `elapsed > span`).
+pub(crate) fn pro_rata(amount: i128, elapsed: u64, span: u64) -> Result<i128, StakingError> {
+    if span == 0 {
+        return Err(StakingError::InvalidAmount);
+    }
+    let a = u128::try_from(amount).map_err(|_| StakingError::InvalidAmount)?;
+    let (s, e) = (span as u128, elapsed as u128);
+    let whole = (a / s).checked_mul(e).ok_or(StakingError::Overflow)?;
+    let part = (a % s) * e / s;
+    let total = whole.checked_add(part).ok_or(StakingError::Overflow)?;
+    i128::try_from(total).map_err(|_| StakingError::Overflow)
+}
+
+/// Seconds of accrued time kept by a top-up: `old_amount * elapsed / new_amount`.
+///
+/// Uses checked `u128` math and a checked conversion back to `u64`; a
+/// position too large for the product returns `StakingError::Overflow`
+/// instead of the old `saturating_mul` + `as u64` (which silently clamped
+/// and could truncate, corrupting `effective_start_time`).
+pub(crate) fn weighted_duration(
+    old_amount: i128,
+    elapsed: u64,
+    new_amount: i128,
+) -> Result<u64, StakingError> {
+    if new_amount <= 0 {
+        return Ok(0);
+    }
+    let a = u128::try_from(old_amount).map_err(|_| StakingError::InvalidAmount)?;
+    let n = new_amount as u128;
+    let product = a
+        .checked_mul(elapsed as u128)
+        .ok_or(StakingError::Overflow)?;
+    u64::try_from(product / n).map_err(|_| StakingError::Overflow)
+}
+
 /// Computes the time-weighted reward-eligible principal for a user over their active stake period.
 pub fn get_time_weighted_amount(env: &Env, user: &Address) -> i128 {
     let stake_position: Option<StakePosition> =
@@ -730,8 +769,11 @@ pub fn get_time_weighted_amount(env: &Env, user: &Address) -> i128 {
                 pos.amount
             } else {
                 let elapsed = current_time.saturating_sub(pos.start_time).min(total_span);
-                ((pos.amount as u128).saturating_mul(elapsed as u128) / (total_span as u128))
-                    as i128
+                // Exact for every position size; an error is only possible
+                // for corrupt state (negative amount), and it is surfaced as
+                // a typed contract error instead of a wrapped value.
+                pro_rata(pos.amount, elapsed, total_span)
+                    .unwrap_or_else(|e| soroban_sdk::panic_with_error!(env, e))
             }
         }
         None => 0,
@@ -995,6 +1037,7 @@ pub fn execute_slash(env: &Env, admin: &Address, user: &Address) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soroban_sdk::testutils::Address as _;
     use soroban_sdk::Env;
 
     #[test]

@@ -2,6 +2,8 @@
 #![deny(dead_code)]
 
 mod contract;
+#[cfg(test)]
+mod accrual_overflow_tests;
 mod types;
 
 #[cfg(test)]
